@@ -43,8 +43,16 @@ bool g_oneShotRequested = false;
 
 #if FREEINK_CAP_BLE_HID_HOST
 
+struct SensorSlot {
+  SwitchBotReading reading{};
+  bool isConfirmedMeter = false;  // Set ONLY by 0xFD3D model 0x77 (W3400010), 0x54 (Meter), or 0x69 (Meter Plus)
+  bool hasPendingTemp = false;
+  float pendingTempC = 0.0f;
+  uint8_t pendingHum = 0;
+};
+
 portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
-SwitchBotReading g_sensors[kMaxSensors] = {};
+SensorSlot g_sensors[kMaxSensors] = {};
 int g_sensorCount = 0;
 int g_selectedIdx = 0;
 char g_preferredMac[18] = "";
@@ -66,16 +74,21 @@ void normalizeMac(const char* src, char* dst, size_t cap) {
 
 int findOrCreateSensorLocked(const char* mac) {
   for (int i = 0; i < g_sensorCount; ++i) {
-    if (std::strcmp(g_sensors[i].mac, mac) == 0) return i;
+    if (std::strcmp(g_sensors[i].reading.mac, mac) == 0) return i;
   }
   if (g_sensorCount < kMaxSensors) {
     int idx = g_sensorCount++;
-    g_sensors[idx] = SwitchBotReading{};
-    std::strncpy(g_sensors[idx].mac, mac, sizeof(g_sensors[idx].mac) - 1);
-    if (g_preferredMac[0] != '\0' && std::strcmp(g_preferredMac, mac) == 0) {
-      g_selectedIdx = idx;
-    }
+    g_sensors[idx] = SensorSlot{};
+    std::strncpy(g_sensors[idx].reading.mac, mac, sizeof(g_sensors[idx].reading.mac) - 1);
     return idx;
+  }
+  // If full, evict any unconfirmed non-meter slot so real meters always fit.
+  for (int i = 0; i < g_sensorCount; ++i) {
+    if (!g_sensors[i].isConfirmedMeter) {
+      g_sensors[i] = SensorSlot{};
+      std::strncpy(g_sensors[i].reading.mac, mac, sizeof(g_sensors[i].reading.mac) - 1);
+      return i;
+    }
   }
   return -1;
 }
@@ -86,31 +99,50 @@ int64_t currentEpochIfPlausible() {
   return (now >= 1704067200) ? static_cast<int64_t>(now) : 0;
 }
 
+bool mfgMacMatches(const std::string& mfg, const char* macStr) {
+  // mfg[2..7] holds the 6-byte device MAC in big-endian order for SwitchBot W3400010.
+  if (mfg.size() < 8 || !macStr || std::strlen(macStr) < 17) return false;
+  char expected[18];
+  std::snprintf(expected, sizeof(expected), "%02X:%02X:%02X:%02X:%02X:%02X", static_cast<unsigned>(uint8_t(mfg[2])),
+                static_cast<unsigned>(uint8_t(mfg[3])), static_cast<unsigned>(uint8_t(mfg[4])),
+                static_cast<unsigned>(uint8_t(mfg[5])), static_cast<unsigned>(uint8_t(mfg[6])),
+                static_cast<unsigned>(uint8_t(mfg[7])));
+  return std::strcmp(expected, macStr) == 0;
+}
+
 class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
  public:
   void onResult(const NimBLEAdvertisedDevice* dev) override {
     if (!dev) return;
 
+    bool confirmedMeter = false;
+    bool rejectedNonMeter = false;
     bool gotTempHum = false;
     bool gotBattery = false;
     float tempC = 0.0f;
     uint8_t humidity = 0;
     uint8_t battery = 0;
 
-    // 1. Check Service Data 0xFD3D (SwitchBot battery + model, and legacy Meter temp/hum)
+    // 1. Check Service Data 0xFD3D (authoritative SwitchBot device model + battery).
+    // Non-thermometer SwitchBot devices (locks, hubs, motion sensors) also use 0x0969
+    // with timestamps/flags in bytes 8..12, so we MUST gate on 0xFD3D model bytes:
+    //   0x77 ('w') = Outdoor Meter (W3400010)
+    //   0x54 ('T') = Meter
+    //   0x69 ('i') = Meter Plus
     const NimBLEUUID sbUuid(static_cast<uint16_t>(0xFD3D));
     const std::string svc = dev->getServiceData(sbUuid);
-    if (svc.size() >= 3) {
+    if (!svc.empty()) {
       const uint8_t model = static_cast<uint8_t>(svc[0]) & 0x7F;
-      const uint8_t bat = static_cast<uint8_t>(svc[2]) & 0x7F;
-      if (model == 0x77) {
-        // Outdoor Meter (W3400010): battery in svc[2], temp/humidity in mfg 0x0969.
+      if (model == 0x77 && svc.size() >= 3) {
+        confirmedMeter = true;
+        const uint8_t bat = static_cast<uint8_t>(svc[2]) & 0x7F;
         if (bat <= 100) {
           battery = bat;
           gotBattery = true;
         }
       } else if ((model == 0x54 || model == 0x69) && svc.size() >= 6) {
-        // Indoor Meter / Meter Plus: battery + temp + humidity all in 0xFD3D.
+        confirmedMeter = true;
+        const uint8_t bat = static_cast<uint8_t>(svc[2]) & 0x7F;
         const uint8_t b3 = static_cast<uint8_t>(svc[3]);
         const uint8_t b4 = static_cast<uint8_t>(svc[4]);
         const uint8_t b5 = static_cast<uint8_t>(svc[5]);
@@ -126,16 +158,23 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
           battery = bat;
           gotBattery = true;
         }
+      } else {
+        rejectedNonMeter = true;
       }
     }
 
-    // 2. Check Manufacturer Specific Data 0x0969 (Woan / SwitchBot Outdoor Meter W3400010)
-    // In NimBLE-Arduino, bytes [0..1] are little-endian company ID (0x69, 0x09).
-    // Bytes [2..7] are the 6-byte device MAC; [10]=frac, [11]=sign+int, [12]=humidity.
+    if (rejectedNonMeter) return;
+
+    char macBuf[18];
+    normalizeMac(dev->getAddress().toString().c_str(), macBuf, sizeof(macBuf));
+
+    // 2. Check Manufacturer Specific Data 0x0969 (Woan / SwitchBot Outdoor Meter W3400010).
+    // W3400010 payload is strictly 14 bytes in NimBLE: 2B company ID (0x69, 0x09) + 6B MAC + 6B sensor data.
     const uint8_t mfgCount = dev->getManufacturerDataCount();
     for (uint8_t i = 0; i < mfgCount; ++i) {
       const std::string mfg = dev->getManufacturerData(i);
-      if (mfg.size() >= 13 && static_cast<uint8_t>(mfg[0]) == 0x69 && static_cast<uint8_t>(mfg[1]) == 0x09) {
+      if (mfg.size() == 14 && static_cast<uint8_t>(mfg[0]) == 0x69 && static_cast<uint8_t>(mfg[1]) == 0x09 &&
+          mfgMacMatches(mfg, macBuf)) {
         const uint8_t b10 = static_cast<uint8_t>(mfg[10]);
         const uint8_t b11 = static_cast<uint8_t>(mfg[11]);
         const uint8_t b12 = static_cast<uint8_t>(mfg[12]);
@@ -151,10 +190,8 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
       }
     }
 
-    if (!gotTempHum && !gotBattery) return;
+    if (!confirmedMeter && !gotTempHum) return;
 
-    char macBuf[18];
-    normalizeMac(dev->getAddress().toString().c_str(), macBuf, sizeof(macBuf));
     const uint8_t addrType = dev->getAddress().getType();
     const int8_t rssi = static_cast<int8_t>(dev->getRSSI());
     const uint32_t nowMs = millis();
@@ -163,23 +200,29 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
     taskENTER_CRITICAL(&g_mux);
     const int idx = findOrCreateSensorLocked(macBuf);
     if (idx >= 0) {
-      auto& s = g_sensors[idx];
+      auto& slot = g_sensors[idx];
+      auto& s = slot.reading;
       s.rssi = rssi;
       s.addrType = addrType;
-      if (gotTempHum) {
-        s.tempC = tempC;
-        s.humidity = humidity;
-        s.valid = true;
-        s.updatedAtMs = nowMs;
-        s.updatedEpoch = nowEpoch;
+      if (confirmedMeter) {
+        slot.isConfirmedMeter = true;
       }
       if (gotBattery) {
         s.battery = battery;
         s.hasBattery = true;
-        if (s.valid) {
-          s.updatedAtMs = nowMs;
-          if (nowEpoch != 0) s.updatedEpoch = nowEpoch;
-        }
+      }
+      if (gotTempHum) {
+        slot.pendingTempC = tempC;
+        slot.pendingHum = humidity;
+        slot.hasPendingTemp = true;
+      }
+      // Only expose as a valid thermometer reading once 0xFD3D has confirmed this MAC is a Meter!
+      if (slot.isConfirmedMeter && slot.hasPendingTemp) {
+        s.tempC = slot.pendingTempC;
+        s.humidity = slot.pendingHum;
+        s.valid = true;
+        s.updatedAtMs = nowMs;
+        if (nowEpoch != 0) s.updatedEpoch = nowEpoch;
       }
     }
     taskEXIT_CRITICAL(&g_mux);
@@ -188,23 +231,44 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
 
 SwitchBotScanCallbacks g_scanCallbacks;
 
+int countConfirmedValidLocked() {
+  int n = 0;
+  for (int i = 0; i < g_sensorCount; ++i) {
+    if (g_sensors[i].isConfirmedMeter && g_sensors[i].reading.valid) ++n;
+  }
+  return n;
+}
+
 int resolveSelectedIndexLocked() {
   if (g_sensorCount <= 0) return -1;
   if (g_preferredMac[0] != '\0') {
     for (int i = 0; i < g_sensorCount; ++i) {
-      if (std::strcmp(g_sensors[i].mac, g_preferredMac) == 0 && g_sensors[i].valid) return i;
+      if (g_sensors[i].isConfirmedMeter && g_sensors[i].reading.valid &&
+          std::strcmp(g_sensors[i].reading.mac, g_preferredMac) == 0) {
+        g_selectedIdx = i;
+        return i;
+      }
     }
   }
-  if (g_selectedIdx >= 0 && g_selectedIdx < g_sensorCount && g_sensors[g_selectedIdx].valid) {
+  if (g_selectedIdx >= 0 && g_selectedIdx < g_sensorCount && g_sensors[g_selectedIdx].isConfirmedMeter &&
+      g_sensors[g_selectedIdx].reading.valid) {
     return g_selectedIdx;
   }
+  // Pick the strongest-RSSI confirmed meter by default.
+  int bestIdx = -1;
+  int8_t bestRssi = -128;
   for (int i = 0; i < g_sensorCount; ++i) {
-    if (g_sensors[i].valid) {
-      g_selectedIdx = i;
-      return i;
+    if (g_sensors[i].isConfirmedMeter && g_sensors[i].reading.valid) {
+      if (bestIdx < 0 || g_sensors[i].reading.rssi > bestRssi) {
+        bestIdx = i;
+        bestRssi = g_sensors[i].reading.rssi;
+      }
     }
   }
-  return 0;
+  if (bestIdx >= 0) {
+    g_selectedIdx = bestIdx;
+  }
+  return bestIdx;
 }
 
 #endif  // FREEINK_CAP_BLE_HID_HOST
@@ -317,17 +381,21 @@ void resumeScanAfterGatt() {
 bool getSelectedReading(SwitchBotReading& out, int* outIndex, int* outCount) {
 #if FREEINK_CAP_BLE_HID_HOST
   taskENTER_CRITICAL(&g_mux);
-  const int count = g_sensorCount;
+  const int count = countConfirmedValidLocked();
   const int idx = resolveSelectedIndexLocked();
+  int confirmedPos = 0;
   bool hasValid = false;
-  if (idx >= 0 && idx < g_sensorCount) {
-    out = g_sensors[idx];
-    hasValid = out.valid;
+  if (idx >= 0 && idx < g_sensorCount && g_sensors[idx].isConfirmedMeter && g_sensors[idx].reading.valid) {
+    out = g_sensors[idx].reading;
+    hasValid = true;
+    for (int i = 0; i < idx; ++i) {
+      if (g_sensors[i].isConfirmedMeter && g_sensors[i].reading.valid) ++confirmedPos;
+    }
   } else {
     out = SwitchBotReading{};
   }
   taskEXIT_CRITICAL(&g_mux);
-  if (outIndex) *outIndex = (idx >= 0) ? idx : 0;
+  if (outIndex) *outIndex = confirmedPos;
   if (outCount) *outCount = count;
   return hasValid;
 #else
@@ -341,12 +409,22 @@ bool getSelectedReading(SwitchBotReading& out, int* outIndex, int* outCount) {
 bool cycleSelectedDevice(int delta, char* outMac, size_t outMacCap) {
 #if FREEINK_CAP_BLE_HID_HOST
   taskENTER_CRITICAL(&g_mux);
-  if (g_sensorCount <= 1) {
+  int validIndices[kMaxSensors];
+  int validCount = 0;
+  int currentPos = 0;
+  for (int i = 0; i < g_sensorCount; ++i) {
+    if (g_sensors[i].isConfirmedMeter && g_sensors[i].reading.valid) {
+      if (i == g_selectedIdx) currentPos = validCount;
+      validIndices[validCount++] = i;
+    }
+  }
+  if (validCount <= 1) {
     taskEXIT_CRITICAL(&g_mux);
     return false;
   }
-  g_selectedIdx = (g_selectedIdx + g_sensorCount + (delta >= 0 ? 1 : -1)) % g_sensorCount;
-  std::strncpy(g_preferredMac, g_sensors[g_selectedIdx].mac, sizeof(g_preferredMac) - 1);
+  const int nextPos = (currentPos + validCount + (delta >= 0 ? 1 : -1)) % validCount;
+  g_selectedIdx = validIndices[nextPos];
+  std::strncpy(g_preferredMac, g_sensors[g_selectedIdx].reading.mac, sizeof(g_preferredMac) - 1);
   g_preferredMac[sizeof(g_preferredMac) - 1] = '\0';
   if (outMac && outMacCap > 0) {
     std::strncpy(outMac, g_preferredMac, outMacCap - 1);
@@ -364,14 +442,15 @@ bool cycleSelectedDevice(int delta, char* outMac, size_t outMacCap) {
 
 void seedCachedReading(const SwitchBotReading& reading) {
 #if FREEINK_CAP_BLE_HID_HOST
-  if (!reading.valid || reading.mac[0] == '\0') return;
+  if (!reading.valid || !reading.hasBattery || reading.mac[0] == '\0') return;
   char macBuf[18];
   normalizeMac(reading.mac, macBuf, sizeof(macBuf));
   taskENTER_CRITICAL(&g_mux);
   const int idx = findOrCreateSensorLocked(macBuf);
-  if (idx >= 0 && !g_sensors[idx].valid) {
-    g_sensors[idx] = reading;
-    std::strncpy(g_sensors[idx].mac, macBuf, sizeof(g_sensors[idx].mac) - 1);
+  if (idx >= 0 && !g_sensors[idx].reading.valid) {
+    g_sensors[idx].isConfirmedMeter = true;
+    g_sensors[idx].reading = reading;
+    std::strncpy(g_sensors[idx].reading.mac, macBuf, sizeof(g_sensors[idx].reading.mac) - 1);
   }
   taskEXIT_CRITICAL(&g_mux);
 #else

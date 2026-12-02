@@ -670,6 +670,10 @@ static void handleThermometerTimerWake() {
   // when we already know it, refreshing battery once per hour (every 30 wakes @ 2m).
   const bool needBattery = !rtc.lastReading.hasBattery || (nextWake % 30 == 0);
 
+  if (rtc.lastReading.valid && rtc.lastReading.hasBattery) {
+    switchbot::seedCachedReading(rtc.lastReading);
+  }
+
   SwitchBotReading fresh{};
   const char* prefMac = rtc.targetMac[0] ? rtc.targetMac : nullptr;
   const bool gotFresh = switchbot::scanOnce(prefMac, fresh, 5500, needBattery);
