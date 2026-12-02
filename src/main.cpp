@@ -692,15 +692,15 @@ static void handleThermometerTimerWake() {
   const bool hadPrevious = rtc.lastReading.valid;
   const SwitchBotReading shown = gotFresh ? fresh : rtc.lastReading;
   const bool isCached = !gotFresh && hadPrevious;
-  const bool valueChanged = gotFresh && !fresh.roughlyEquals(rtc.lastReading);
-  const bool periodicClockOrCleanTick = (nextWake % 10 == 0);
-  const bool shouldRepaint = valueChanged || (!hadPrevious && gotFresh) || (shown.valid && periodicClockOrCleanTick);
+  // Repaint on every wake that received a fresh BLE reading so both temperature/humidity
+  // and the "Updated HH:MM" timestamp stay live every 2 minutes.
+  const bool shouldRepaint = gotFresh;
 
   if (shouldRepaint) {
 #if !FREEINK_MCU_C3
     freeink::applyXteinkDisplayController();
 #endif
-    display.begin(/*seamless=*/true);
+    display.begin(/*seamless=*/false);
     display.setInverted(false);
     renderer.begin();
     renderer.setOrientation(GfxRenderer::Orientation::Portrait);
@@ -723,9 +723,7 @@ static void handleThermometerTimerWake() {
     cfg.nowMs = millis();
 
     thermometer_ui::renderDashboard(renderer, shown, cfg);
-    const HalDisplay::RefreshMode mode =
-        (!hadPrevious || (nextWake % 10 == 0)) ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
-    renderer.displayBuffer(mode);
+    renderer.displayBuffer(HalDisplay::HALF_REFRESH);
     display.deepSleep();
   }
 

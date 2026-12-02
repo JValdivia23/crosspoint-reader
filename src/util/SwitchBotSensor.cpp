@@ -450,6 +450,8 @@ void seedCachedReading(const SwitchBotReading& reading) {
   if (idx >= 0 && !g_sensors[idx].reading.valid) {
     g_sensors[idx].isConfirmedMeter = true;
     g_sensors[idx].reading = reading;
+    // Clear previous-boot millis() timestamp so scanOnce() never mistakes seeded RTC data for a fresh packet.
+    g_sensors[idx].reading.updatedAtMs = 0;
     std::strncpy(g_sensors[idx].reading.mac, macBuf, sizeof(g_sensors[idx].reading.mac) - 1);
   }
   taskEXIT_CRITICAL(&g_mux);
@@ -469,8 +471,17 @@ bool getRecentReading(SwitchBotReading& out, uint32_t maxAgeMs) {
 
 bool scanOnce(const char* preferredMac, SwitchBotReading& out, uint32_t timeoutMs, bool waitForBattery) {
 #if FREEINK_CAP_BLE_HID_HOST
-  // Clear prior readings' timestamps so we detect a fresh packet from this scan window.
-  const uint32_t startMs = millis();
+  // Clear prior readings' timestamps so we ONLY accept a genuinely new BLE packet from this scan window.
+  taskENTER_CRITICAL(&g_mux);
+  for (int i = 0; i < g_sensorCount; ++i) {
+    g_sensors[i].reading.updatedAtMs = 0;
+    if (waitForBattery) {
+      g_sensors[i].reading.hasBattery = false;
+    }
+  }
+  taskEXIT_CRITICAL(&g_mux);
+
+  const uint32_t startMs = std::max<uint32_t>(1, millis());
   if (!startLiveScan(preferredMac)) {
     return false;
   }
