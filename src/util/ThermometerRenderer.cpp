@@ -202,6 +202,148 @@ void formatUpdatedText(const SwitchBotReading& reading, const ThermometerViewCon
   std::snprintf(buf, cap, "%s", cfg.isCachedReading ? "Showing last known reading" : "Updated via BLE");
 }
 
+void drawDottedHLine(const GfxRenderer& r, int x0, int x1, int y, int step = 6) {
+  for (int x = x0; x <= x1; x += step) {
+    r.drawPixel(x, y, true);
+  }
+}
+
+void drawDottedVLine(const GfxRenderer& r, int x, int y0, int y1, int step = 6) {
+  for (int y = y0; y <= y1; y += step) {
+    r.drawPixel(x, y, true);
+  }
+}
+
+void drawHistoryChart12h(const GfxRenderer& renderer, int cardX, int cardY, int cardW, int cardH,
+                         const SwitchBotReading& reading, const ThermometerViewConfig& cfg) {
+  renderer.drawRoundedRect(cardX, cardY, cardW, cardH, 2, 16, true);
+
+  const int headerY = cardY + 12;
+  renderer.drawText(UI_10_FONT_ID, cardX + 16, headerY, "LAST 12H", true, EpdFontFamily::BOLD);
+
+  const int plotX = cardX + 54;
+  const int plotW = cardW - 70;
+  const int plotY = cardY + 42;
+  const int plotH = 104;
+
+  const SwitchBotTempHistory12h* hist = cfg.history12h;
+  const bool macMatches =
+      hist != nullptr && hist->mac[0] != '\0' &&
+      (!reading.valid || reading.mac[0] == '\0' || std::strcmp(hist->mac, reading.mac) == 0);
+
+  int validCount = 0;
+  float minV = 1000.0f;
+  float maxV = -1000.0f;
+  if (macMatches) {
+    for (int i = 0; i < kChartBucketCount; ++i) {
+      if (hist->tempTenthsC[i] == kChartEmptySample) continue;
+      const float tc = static_cast<float>(hist->tempTenthsC[i]) * 0.1f;
+      const float v = cfg.useCelsius ? tc : (tc * 9.0f / 5.0f + 32.0f);
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+      ++validCount;
+    }
+  }
+
+  // Subtle dotted grid lines (horizontal: top/mid/bottom, vertical: -9h/-6h/-3h)
+  drawDottedHLine(renderer, plotX, plotX + plotW, plotY, 6);
+  drawDottedHLine(renderer, plotX, plotX + plotW, plotY + plotH / 2, 6);
+  drawDottedHLine(renderer, plotX, plotX + plotW, plotY + plotH, 4);
+  drawDottedVLine(renderer, plotX + plotW / 4, plotY, plotY + plotH, 6);
+  drawDottedVLine(renderer, plotX + plotW / 2, plotY, plotY + plotH, 6);
+  drawDottedVLine(renderer, plotX + (plotW * 3) / 4, plotY, plotY + plotH, 6);
+
+  // Bottom X-axis labels
+  const int xLabelY = plotY + plotH + 10;
+  renderer.drawText(SMALL_FONT_ID, plotX, xLabelY, "-12h", true, EpdFontFamily::REGULAR);
+  const int midLblW = renderer.getTextWidth(SMALL_FONT_ID, "-6h", EpdFontFamily::REGULAR);
+  renderer.drawText(SMALL_FONT_ID, plotX + (plotW - midLblW) / 2, xLabelY, "-6h", true, EpdFontFamily::REGULAR);
+  const int nowLblW = renderer.getTextWidth(SMALL_FONT_ID, "Now", EpdFontFamily::REGULAR);
+  renderer.drawText(SMALL_FONT_ID, plotX + plotW - nowLblW, xLabelY, "Now", true, EpdFontFamily::REGULAR);
+
+  if (validCount == 0) {
+    renderer.drawCenteredText(UI_10_FONT_ID, plotY + 28, "Collecting 12h history...", true, EpdFontFamily::REGULAR);
+    renderer.drawCenteredText(SMALL_FONT_ID, plotY + 58, "Plug USB to load sensor history", true,
+                              EpdFontFamily::REGULAR);
+    return;
+  }
+
+  // Range summary in top-right of chart card
+  char rangeBuf[40];
+  std::snprintf(rangeBuf, sizeof(rangeBuf), "L %.1f°  H %.1f°", minV, maxV);
+  const int rangeW = renderer.getTextWidth(SMALL_FONT_ID, rangeBuf, EpdFontFamily::REGULAR);
+  renderer.drawText(SMALL_FONT_ID, cardX + cardW - 16 - rangeW, headerY + 2, rangeBuf, true, EpdFontFamily::REGULAR);
+
+  // Clean integer Y-axis bounds with minimum 2° span and even range for clean midpoint tick
+  float yMin = std::floor(minV - 0.3f);
+  float yMax = std::ceil(maxV + 0.3f);
+  if (yMax - yMin < 2.0f) {
+    const float mid = 0.5f * (minV + maxV);
+    yMin = std::floor(mid - 1.0f);
+    yMax = std::ceil(mid + 1.0f);
+  }
+  if ((static_cast<int>(std::lround(yMax - yMin)) & 1) != 0) {
+    yMax += 1.0f;
+  }
+  const float ySpan = std::max(2.0f, yMax - yMin);
+
+  const int yTicks[3] = {static_cast<int>(std::lround(yMax)),
+                         static_cast<int>(std::lround(0.5f * (yMin + yMax))),
+                         static_cast<int>(std::lround(yMin))};
+  const int yTickPos[3] = {plotY, plotY + plotH / 2, plotY + plotH};
+  const int smallAsc = renderer.getFontAscenderSize(SMALL_FONT_ID);
+  for (int t = 0; t < 3; ++t) {
+    char tBuf[12];
+    std::snprintf(tBuf, sizeof(tBuf), "%d°", yTicks[t]);
+    const int tw = renderer.getTextWidth(SMALL_FONT_ID, tBuf, EpdFontFamily::REGULAR);
+    const int ty = yTickPos[t] - smallAsc / 2 - 2;
+    renderer.drawText(SMALL_FONT_ID, plotX - 8 - tw, ty, tBuf, true, EpdFontFamily::REGULAR);
+  }
+
+  // Plot connected temperature curve (connect gaps up to 30 min = 3 buckets)
+  int prevIdx = -1;
+  int prevX = 0;
+  int prevY = 0;
+  bool prevConnected = false;
+  int lastX = -1;
+  int lastY = -1;
+
+  for (int i = 0; i < kChartBucketCount; ++i) {
+    if (hist->tempTenthsC[i] == kChartEmptySample) continue;
+    const float tc = static_cast<float>(hist->tempTenthsC[i]) * 0.1f;
+    const float v = cfg.useCelsius ? tc : (tc * 9.0f / 5.0f + 32.0f);
+
+    const int px = plotX + (i * plotW) / (kChartBucketCount - 1);
+    const float norm = std::max(0.0f, std::min(1.0f, (v - yMin) / ySpan));
+    const int py = plotY + plotH - static_cast<int>(std::lround(norm * static_cast<float>(plotH)));
+
+    if (prevIdx >= 0 && (i - prevIdx) <= 3) {
+      renderer.drawLine(prevX, prevY, px, py, 3, true);
+      prevConnected = true;
+    } else {
+      if (prevIdx >= 0 && !prevConnected) {
+        renderer.fillRoundedRect(prevX - 2, prevY - 2, 5, 5, 2, Color::Black);
+      }
+      prevConnected = false;
+    }
+
+    prevIdx = i;
+    prevX = px;
+    prevY = py;
+    lastX = px;
+    lastY = py;
+  }
+
+  // Highlight latest sample point
+  if (lastX >= 0) {
+    renderer.fillRoundedRect(lastX - 4, lastY - 4, 9, 9, 4, Color::Black);
+  }
+  if (validCount == 1) {
+    renderer.drawText(SMALL_FONT_ID, plotX + 12, plotY + plotH / 2 - 8, "Building 12h trend...", true,
+                      EpdFontFamily::REGULAR);
+  }
+}
+
 }  // namespace
 
 void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& reading, const ThermometerViewConfig& cfg) {
@@ -214,7 +356,7 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& readin
   const int centerX = W / 2;
 
   // --- Top Header Bar ---
-  const int headerY = 26;
+  const int headerY = 22;
   renderer.drawText(UI_12_FONT_ID, padX, headerY, "SWITCHBOT", true, EpdFontFamily::BOLD);
 
   char modeBadge[24];
@@ -241,15 +383,12 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& readin
   renderer.fillRoundedRect(badgeX, badgeY, badgeW, badgeH, badgeH / 2, Color::Black);
   drawTextCenteredInBox(renderer, SMALL_FONT_ID, EpdFontFamily::BOLD, badgeX, badgeY, badgeW, badgeH, modeBadge, false);
 
-  renderer.drawLine(padX, headerY + 36, W - padX, headerY + 36, 2, true);
+  renderer.drawLine(padX, headerY + 34, W - padX, headerY + 34, 2, true);
 
-  // --- Hero Temperature Card ---
-  const int heroY = 92;
-  const int heroH = 290;
+  // --- Hero Temperature Card (no redundant unit subtitle) ---
+  const int heroY = 70;
+  const int heroH = 222;
   renderer.drawRoundedRect(padX, heroY, contentW, heroH, 2, 18, true);
-
-  const char* heroLabel = cfg.useCelsius ? "TEMPERATURE (CELSIUS)" : "TEMPERATURE (FAHRENHEIT)";
-  renderer.drawCenteredText(UI_10_FONT_ID, heroY + 22, heroLabel, true, EpdFontFamily::BOLD);
 
   if (reading.valid) {
     const float primary = cfg.useCelsius ? reading.tempC : reading.tempF();
@@ -260,11 +399,11 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& readin
 
     const int len = static_cast<int>(std::strlen(bigTemp));
     const int digitW = (len >= 7) ? 50 : (len == 6 ? 58 : 66);
-    const int digitH = (len >= 7) ? 98 : (len == 6 ? 114 : 126);
+    const int digitH = (len >= 7) ? 98 : (len == 6 ? 112 : 120);
     const int stroke = (len >= 7) ? 11 : 13;
     const int gap = (len >= 7) ? 10 : 12;
 
-    const int bigY = heroY + 66 + (126 - digitH) / 2;
+    const int bigY = heroY + 24 + (120 - digitH) / 2;
     drawBigStringCentered(renderer, centerX, bigY, bigTemp, digitW, digitH, stroke, gap);
 
     // Subtle alternate-unit capsule underneath (optically centered)
@@ -272,35 +411,35 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& readin
     std::snprintf(altBuf, sizeof(altBuf), "%.1f °%c", secondary, cfg.useCelsius ? 'F' : 'C');
     const int altW = renderer.getTextWidth(UI_12_FONT_ID, altBuf, EpdFontFamily::REGULAR);
     const int pillW = altW + 40;
-    const int pillH = 42;
+    const int pillH = 38;
     const int pillX = centerX - pillW / 2;
     const int pillY = heroY + heroH - pillH - 18;
     renderer.drawRoundedRect(pillX, pillY, pillW, pillH, 1, pillH / 2, true);
     drawTextCenteredInBox(renderer, UI_12_FONT_ID, EpdFontFamily::REGULAR, pillX, pillY, pillW, pillH, altBuf, true);
   } else {
-    renderer.drawCenteredText(UI_12_FONT_ID, heroY + 118, "Scanning for SwitchBot...", true, EpdFontFamily::BOLD);
-    renderer.drawCenteredText(UI_10_FONT_ID, heroY + 158, "Waiting for BLE broadcast (W3400010)", true,
+    renderer.drawCenteredText(UI_12_FONT_ID, heroY + 84, "Scanning for SwitchBot...", true, EpdFontFamily::BOLD);
+    renderer.drawCenteredText(UI_10_FONT_ID, heroY + 122, "Waiting for BLE broadcast (W3400010)", true,
                               EpdFontFamily::REGULAR);
   }
 
   // --- Metric Cards Row (Humidity & Sensor Battery) ---
   const int cardGap = 18;
-  const int cardY = heroY + heroH + 24;
-  const int cardH = 166;
+  const int cardY = heroY + heroH + 16;
+  const int cardH = 128;
   const int cardW = (contentW - cardGap) / 2;
 
   // Left card: Humidity
   renderer.drawRoundedRect(padX, cardY, cardW, cardH, 2, 16, true);
   const char* humTitle = "HUMIDITY";
   const int humTitleW = renderer.getTextWidth(UI_10_FONT_ID, humTitle, EpdFontFamily::BOLD);
-  renderer.drawText(UI_10_FONT_ID, padX + (cardW - humTitleW) / 2, cardY + 20, humTitle, true, EpdFontFamily::BOLD);
+  renderer.drawText(UI_10_FONT_ID, padX + (cardW - humTitleW) / 2, cardY + 14, humTitle, true, EpdFontFamily::BOLD);
 
   if (reading.valid) {
     char humBuf[12];
     std::snprintf(humBuf, sizeof(humBuf), "%u%%", static_cast<unsigned>(reading.humidity));
-    drawBigStringCentered(renderer, padX + cardW / 2, cardY + 66, humBuf, 34, 62, 8, 8);
+    drawBigStringCentered(renderer, padX + cardW / 2, cardY + 50, humBuf, 30, 54, 7, 7);
   } else {
-    drawBigStringCentered(renderer, padX + cardW / 2, cardY + 66, "--", 34, 62, 8, 8);
+    drawBigStringCentered(renderer, padX + cardW / 2, cardY + 50, "--", 30, 54, 7, 7);
   }
 
   // Right card: Sensor Battery
@@ -308,50 +447,64 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& readin
   renderer.drawRoundedRect(rightCardX, cardY, cardW, cardH, 2, 16, true);
   const char* batTitle = "SENSOR BAT";
   const int batTitleW = renderer.getTextWidth(UI_10_FONT_ID, batTitle, EpdFontFamily::BOLD);
-  renderer.drawText(UI_10_FONT_ID, rightCardX + (cardW - batTitleW) / 2, cardY + 20, batTitle, true,
+  renderer.drawText(UI_10_FONT_ID, rightCardX + (cardW - batTitleW) / 2, cardY + 14, batTitle, true,
                     EpdFontFamily::BOLD);
 
   if (reading.valid && reading.hasBattery) {
     char sbatBuf[12];
     std::snprintf(sbatBuf, sizeof(sbatBuf), "%u%%", static_cast<unsigned>(reading.battery));
-    const int bw = (reading.battery >= 100) ? 28 : 34;
-    drawBigStringCentered(renderer, rightCardX + cardW / 2, cardY + 66, sbatBuf, bw, 62, 7, 7);
+    const int bw = (reading.battery >= 100) ? 26 : 30;
+    drawBigStringCentered(renderer, rightCardX + cardW / 2, cardY + 50, sbatBuf, bw, 54, 6, 6);
   } else {
-    drawBigStringCentered(renderer, rightCardX + cardW / 2, cardY + 66, "--", 34, 62, 8, 8);
+    drawBigStringCentered(renderer, rightCardX + cardW / 2, cardY + 50, "--", 30, 54, 7, 7);
   }
 
-  // --- Sensor Metadata Footer Card ---
-  const int infoY = cardY + cardH + 24;
-  const int infoH = 112;
+  // --- 12-Hour Temperature History Chart ---
+  const int chartY = cardY + cardH + 16;
+  const int chartH = 184;
+  drawHistoryChart12h(renderer, padX, chartY, contentW, chartH, reading, cfg);
+
+  // --- Compact Sensor Metadata Footer Card ---
+  const int infoY = chartY + chartH + 14;
+  const int infoH = 86;
   renderer.drawRoundedRect(padX, infoY, contentW, infoH, 1, 14, true);
 
-  char line1[64];
+  const bool hasThirdLine = (cfg.syncLine && cfg.syncLine[0] != '\0') || (cfg.sensorCount > 1 && !cfg.isScreensaver);
+
+  char line1[80];
   if (reading.valid && reading.mac[0] != '\0') {
     if (cfg.sensorCount > 1) {
       std::snprintf(line1, sizeof(line1), "Sensor %d/%d  •  %s", cfg.sensorIndex + 1, cfg.sensorCount, reading.mac);
+    } else if (reading.rssi != 0) {
+      std::snprintf(line1, sizeof(line1), "Sensor %s  •  %d dBm", reading.mac, static_cast<int>(reading.rssi));
     } else {
-      std::snprintf(line1, sizeof(line1), "Sensor  %s", reading.mac);
+      std::snprintf(line1, sizeof(line1), "Sensor %s", reading.mac);
     }
   } else {
     std::snprintf(line1, sizeof(line1), "SwitchBot Outdoor Meter (BLE)");
   }
-  renderer.drawCenteredText(UI_10_FONT_ID, infoY + 18, line1, true, EpdFontFamily::BOLD);
 
-  char line2[64];
+  char line2[80];
   formatUpdatedText(reading, cfg, line2, sizeof(line2));
-  if (reading.valid && reading.rssi != 0) {
-    char line2Full[80];
-    std::snprintf(line2Full, sizeof(line2Full), "%s  •  %d dBm", line2, static_cast<int>(reading.rssi));
-    renderer.drawCenteredText(UI_10_FONT_ID, infoY + 52, line2Full, true, EpdFontFamily::REGULAR);
-  } else {
-    renderer.drawCenteredText(UI_10_FONT_ID, infoY + 52, line2, true, EpdFontFamily::REGULAR);
+  if (reading.valid && reading.rssi != 0 && cfg.sensorCount > 1) {
+    char tmp[80];
+    std::snprintf(tmp, sizeof(tmp), "%s  •  %d dBm", line2, static_cast<int>(reading.rssi));
+    std::strncpy(line2, tmp, sizeof(line2) - 1);
+    line2[sizeof(line2) - 1] = '\0';
   }
 
-  if (cfg.syncLine && cfg.syncLine[0] != '\0') {
-    renderer.drawCenteredText(SMALL_FONT_ID, infoY + 84, cfg.syncLine, true, EpdFontFamily::BOLD);
-  } else if (cfg.sensorCount > 1 && !cfg.isScreensaver) {
-    renderer.drawCenteredText(SMALL_FONT_ID, infoY + 84, "Use Up / Down to switch sensor", true,
-                              EpdFontFamily::REGULAR);
+  if (hasThirdLine) {
+    renderer.drawCenteredText(UI_10_FONT_ID, infoY + 8, line1, true, EpdFontFamily::BOLD);
+    renderer.drawCenteredText(UI_10_FONT_ID, infoY + 34, line2, true, EpdFontFamily::REGULAR);
+    if (cfg.syncLine && cfg.syncLine[0] != '\0') {
+      renderer.drawCenteredText(SMALL_FONT_ID, infoY + 62, cfg.syncLine, true, EpdFontFamily::BOLD);
+    } else {
+      renderer.drawCenteredText(SMALL_FONT_ID, infoY + 62, "Use Up / Down to switch sensor", true,
+                                EpdFontFamily::REGULAR);
+    }
+  } else {
+    renderer.drawCenteredText(UI_10_FONT_ID, infoY + 16, line1, true, EpdFontFamily::BOLD);
+    renderer.drawCenteredText(UI_10_FONT_ID, infoY + 48, line2, true, EpdFontFamily::REGULAR);
   }
 
   // --- Bottom Hint (Screensaver Mode) ---
@@ -359,7 +512,7 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& readin
     char hint[72];
     std::snprintf(hint, sizeof(hint), "Auto-updates every %u min  •  Press Power to wake",
                   static_cast<unsigned>(cfg.refreshMinutes));
-    renderer.drawCenteredText(UI_10_FONT_ID, H - 52, hint, true, EpdFontFamily::REGULAR);
+    renderer.drawCenteredText(UI_10_FONT_ID, H - 42, hint, true, EpdFontFamily::REGULAR);
   }
 }
 

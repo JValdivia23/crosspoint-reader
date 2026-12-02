@@ -42,4 +42,9 @@ SyncStatus getSyncStatus();
 // Reset displayed terminal status (e.g. when switching sensors or leaving screen).
 void resetStatus();
 
+// Fast tail-read of /thermometer/history.csv to backfill the last 12 hours for `mac`
+// into the RTC sparkline buffer (safe to call only when SD card is mounted).
+// Returns number of CSV rows merged.
+int loadRecentHistory12h(const char* mac, int64_t nowEpoch);
+
 }  // namespace switchbot_history

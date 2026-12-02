@@ -593,4 +593,102 @@ void resetStatus() {
   }
 }
 
+namespace {
+bool parseCsvTempRow(const char* line, int64_t& outEpoch, char* outMac, size_t outMacCap, float& outTempC) {
+  // Format: timestamp_iso,epoch,mac,temp_f,temp_c,humidity_pct,battery_pct,rssi_dbm
+  const char* c1 = std::strchr(line, ',');
+  if (!c1) return false;
+  const char* c2 = std::strchr(c1 + 1, ',');
+  if (!c2) return false;
+  const char* c3 = std::strchr(c2 + 1, ',');
+  if (!c3) return false;
+  const char* c4 = std::strchr(c3 + 1, ',');
+  if (!c4) return false;
+
+  char* endEpoch = nullptr;
+  const long long ep = std::strtoll(c1 + 1, &endEpoch, 10);
+  if (endEpoch == c1 + 1 || ep < 1704067200LL) return false;
+
+  const size_t macLen = static_cast<size_t>(c3 - (c2 + 1));
+  if (macLen == 0 || macLen >= outMacCap) return false;
+  std::memcpy(outMac, c2 + 1, macLen);
+  outMac[macLen] = '\0';
+
+  char* endTemp = nullptr;
+  const float tc = std::strtof(c4 + 1, &endTemp);
+  if (endTemp == c4 + 1 || tc < -50.0f || tc > 100.0f) return false;
+
+  outEpoch = static_cast<int64_t>(ep);
+  outTempC = tc;
+  return true;
+}
+}  // namespace
+
+int loadRecentHistory12h(const char* mac, int64_t nowEpoch) {
+  if (!mac || mac[0] == '\0') return 0;
+  if (!Storage.exists(kHistoryPath)) return 0;
+
+  HalFile file = Storage.open(kHistoryPath, O_RDONLY);
+  if (!file) return 0;
+
+  constexpr uint64_t kMaxTailBytes = 128ULL * 1024ULL;
+  const uint64_t fileSize = file.size();
+  const uint64_t startPos = (fileSize > kMaxTailBytes) ? (fileSize - kMaxTailBytes) : 0;
+  if (startPos > 0) {
+    file.seek64(startPos);
+  }
+
+  const int64_t cutoffEpoch = (nowEpoch >= 1704067200) ? (nowEpoch - 12LL * 3600LL) : 1704067200LL;
+  const int64_t maxEpoch = (nowEpoch >= 1704067200) ? (nowEpoch + 300LL) : INT64_MAX;
+
+  char readBuf[1024];
+  char lineBuf[192];
+  size_t lineLen = 0;
+  bool skipFirstPartial = (startPos > 0);
+  int merged = 0;
+
+  auto processLine = [&]() {
+    lineBuf[lineLen] = '\0';
+    if (lineLen > 0) {
+      int64_t ep = 0;
+      char rowMac[24] = "";
+      float tc = 0.0f;
+      if (parseCsvTempRow(lineBuf, ep, rowMac, sizeof(rowMac), tc)) {
+        if (std::strcmp(rowMac, mac) == 0 && ep >= cutoffEpoch && ep <= maxEpoch) {
+          switchbot::recordTempHistorySample(mac, ep, tc);
+          ++merged;
+        }
+      }
+    }
+    lineLen = 0;
+  };
+
+  while (true) {
+    const int n = file.read(readBuf, sizeof(readBuf));
+    if (n <= 0) break;
+    for (int i = 0; i < n; ++i) {
+      const char ch = readBuf[i];
+      if (ch == '\n') {
+        if (skipFirstPartial) {
+          skipFirstPartial = false;
+          lineLen = 0;
+        } else {
+          processLine();
+        }
+      } else if (ch != '\r' && !skipFirstPartial) {
+        if (lineLen + 1 < sizeof(lineBuf)) {
+          lineBuf[lineLen++] = ch;
+        }
+      }
+    }
+  }
+  if (!skipFirstPartial && lineLen > 0) {
+    processLine();
+  }
+
+  file.close();
+  LOG_INF("SBT", "Loaded %d CSV samples into 12h chart for %s", merged, mac);
+  return merged;
+}
+
 }  // namespace switchbot_history

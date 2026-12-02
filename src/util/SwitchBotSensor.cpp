@@ -29,7 +29,8 @@ bool SwitchBotReading::roughlyEquals(const SwitchBotReading& other) const {
 namespace switchbot {
 namespace {
 
-constexpr uint32_t kRtcMagic = 0x53425448;  // "SBTH"
+constexpr uint32_t kRtcMagic = 0x53425448;       // "SBTH"
+constexpr uint32_t kRtcChartMagic = 0x53424348;  // "SBCH"
 constexpr int kMaxSensors = 8;
 
 struct RawRtcBlob {
@@ -37,7 +38,13 @@ struct RawRtcBlob {
   RtcScreensaverState state;
 };
 
+struct RawRtcChartBlob {
+  uint32_t magic;
+  SwitchBotTempHistory12h chart;
+};
+
 RTC_DATA_ATTR RawRtcBlob g_rtcBlob = {};
+RTC_DATA_ATTR RawRtcChartBlob g_rtcChartBlob = {};
 
 bool g_oneShotRequested = false;
 
@@ -564,6 +571,80 @@ void clearRtcScreensaverActive() {
     g_rtcBlob.state.oneShot = false;
     g_rtcBlob.state.wakeCount = 0;
   }
+}
+
+namespace {
+void initEmptyChart(SwitchBotTempHistory12h& c, const char* mac) {
+  std::memset(&c, 0, sizeof(c));
+  if (mac && mac[0] != '\0') {
+    std::strncpy(c.mac, mac, sizeof(c.mac) - 1);
+    c.mac[sizeof(c.mac) - 1] = '\0';
+  }
+  for (int i = 0; i < kChartBucketCount; ++i) {
+    c.tempTenthsC[i] = kChartEmptySample;
+  }
+}
+
+void ensureChartValid() {
+  if (g_rtcChartBlob.magic != kRtcChartMagic) {
+    g_rtcChartBlob.magic = kRtcChartMagic;
+    initEmptyChart(g_rtcChartBlob.chart, nullptr);
+  }
+}
+}  // namespace
+
+void resetTempHistory12h(const char* mac) {
+  g_rtcChartBlob.magic = kRtcChartMagic;
+  initEmptyChart(g_rtcChartBlob.chart, mac);
+}
+
+void recordTempHistorySample(const char* mac, int64_t epoch, float tempC) {
+  if (!mac || mac[0] == '\0' || epoch < 1704067200) return;
+  if (tempC < -50.0f || tempC > 100.0f) return;
+
+  ensureChartValid();
+  auto& c = g_rtcChartBlob.chart;
+  if (c.mac[0] == '\0' || std::strcmp(c.mac, mac) != 0) {
+    initEmptyChart(c, mac);
+  }
+
+  const int64_t bucket = epoch / kChartBucketSeconds;
+  const int16_t tenths = static_cast<int16_t>(std::lround(tempC * 10.0f));
+
+  if (c.latestBucket == 0) {
+    c.latestBucket = bucket;
+    c.tempTenthsC[kChartBucketCount - 1] = tenths;
+    return;
+  }
+
+  if (bucket > c.latestBucket) {
+    const int64_t shift64 = bucket - c.latestBucket;
+    if (shift64 >= kChartBucketCount) {
+      for (int i = 0; i < kChartBucketCount; ++i) {
+        c.tempTenthsC[i] = kChartEmptySample;
+      }
+    } else {
+      const int shift = static_cast<int>(shift64);
+      std::memmove(&c.tempTenthsC[0], &c.tempTenthsC[shift],
+                   static_cast<size_t>(kChartBucketCount - shift) * sizeof(int16_t));
+      for (int i = kChartBucketCount - shift; i < kChartBucketCount; ++i) {
+        c.tempTenthsC[i] = kChartEmptySample;
+      }
+    }
+    c.latestBucket = bucket;
+    c.tempTenthsC[kChartBucketCount - 1] = tenths;
+    return;
+  }
+
+  const int64_t ageBuckets = c.latestBucket - bucket;
+  if (ageBuckets >= 0 && ageBuckets < kChartBucketCount) {
+    c.tempTenthsC[kChartBucketCount - 1 - static_cast<int>(ageBuckets)] = tenths;
+  }
+}
+
+const SwitchBotTempHistory12h& getTempHistory12h() {
+  ensureChartValid();
+  return g_rtcChartBlob.chart;
 }
 
 void requestOneShotThermometerSleep(bool enable) { g_oneShotRequested = enable; }

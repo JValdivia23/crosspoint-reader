@@ -1,7 +1,26 @@
 #pragma once
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
+
+constexpr int kChartBucketCount = 72;         // 72 x 10 min = 12 hours
+constexpr int32_t kChartBucketSeconds = 600;  // 10-minute resolution
+constexpr int16_t kChartEmptySample = INT16_MIN;
+
+struct SwitchBotTempHistory12h {
+  char mac[18] = "";
+  int64_t latestBucket = 0;  // epoch / 600 corresponding to tempTenthsC[kChartBucketCount - 1]
+  int16_t tempTenthsC[kChartBucketCount]{};
+
+  int validCount() const {
+    int n = 0;
+    for (int i = 0; i < kChartBucketCount; ++i) {
+      if (tempTenthsC[i] != kChartEmptySample) ++n;
+    }
+    return n;
+  }
+};
 
 struct SwitchBotReading {
   bool valid = false;
@@ -61,6 +80,11 @@ void saveRtcScreensaverState(bool active, bool oneShot, bool useCelsius, uint8_t
                              const char* targetMac, const char* tzRule, const SwitchBotReading& reading,
                              uint16_t wakeCount);
 void clearRtcScreensaverActive();
+
+// RTC-backed 12-hour temperature sparkline buffer (survives deep sleep with zero SD I/O).
+void resetTempHistory12h(const char* mac = nullptr);
+void recordTempHistorySample(const char* mac, int64_t epoch, float tempC);
+const SwitchBotTempHistory12h& getTempHistory12h();
 
 // One-shot flag set when user triggers "Sleep" from inside ThermometerActivity.
 void requestOneShotThermometerSleep(bool enable);

@@ -682,6 +682,11 @@ static void handleThermometerTimerWake() {
     fresh.battery = rtc.lastReading.battery;
     fresh.hasBattery = true;
   }
+  if (gotFresh && fresh.mac[0] != '\0') {
+    const int64_t sampleEp =
+        fresh.updatedEpoch >= 1704067200 ? fresh.updatedEpoch : static_cast<int64_t>(time(nullptr));
+    switchbot::recordTempHistorySample(fresh.mac, sampleEp, fresh.tempC);
+  }
 
   // If the user pressed Power while we were scanning, abort sleep and boot reader normally.
   if (gpio.isPowerButtonPhysicallyPressed()) {
@@ -721,6 +726,7 @@ static void handleThermometerTimerWake() {
     cfg.clockFormat = rtc.clockFormat;
     cfg.deviceBatteryPct = static_cast<int>(powerManager.getBatteryPercentage());
     cfg.nowMs = millis();
+    cfg.history12h = &switchbot::getTempHistory12h();
 
     thermometer_ui::renderDashboard(renderer, shown, cfg);
     renderer.displayBuffer(HalDisplay::HALF_REFRESH);

@@ -19,6 +19,7 @@ class ThermometerActivity final : public Activity {
   bool scanStarted = false;
   bool syncTriggeredForSession = false;
   bool wasUsbConnected = false;
+  char loadedChartMac[18] = "";
 
  public:
   explicit ThermometerActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)

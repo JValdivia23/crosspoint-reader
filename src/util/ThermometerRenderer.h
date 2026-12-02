@@ -15,8 +15,9 @@ struct ThermometerViewConfig {
   int deviceBatteryPct = -1;     // X4 Classic's own battery (-1 = hide)
   int sensorIndex = 0;
   int sensorCount = 0;
-  uint32_t nowMs = 0;            // millis() for live-mode age display
-  const char* syncLine = nullptr;  // optional history sync status line in footer
+  uint32_t nowMs = 0;                                  // millis() for live-mode age display
+  const char* syncLine = nullptr;                      // optional history sync status line in footer
+  const SwitchBotTempHistory12h* history12h = nullptr; // optional 12h sparkline data
 };
 
 namespace thermometer_ui {

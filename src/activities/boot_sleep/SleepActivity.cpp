@@ -32,6 +32,7 @@
 #include "fontIds.h"
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
+#include "util/SwitchBotHistory.h"
 #include "util/SwitchBotSensor.h"
 #include "util/ThermometerRenderer.h"
 
@@ -1221,6 +1222,16 @@ void SleepActivity::renderThermometerSleepScreen() const {
     }
   }
 
+  if (reading.valid && reading.mac[0] != '\0') {
+    const int64_t nowEp =
+        reading.updatedEpoch >= 1704067200 ? reading.updatedEpoch : static_cast<int64_t>(time(nullptr));
+    const auto& curHist = switchbot::getTempHistory12h();
+    if (std::strcmp(curHist.mac, reading.mac) != 0 || curHist.validCount() < 2) {
+      switchbot_history::loadRecentHistory12h(reading.mac, nowEp);
+    }
+    switchbot::recordTempHistorySample(reading.mac, nowEp, reading.tempC);
+  }
+
   const uint8_t refreshMin = SETTINGS.thermometerRefreshMinutes == 0 ? 2 : SETTINGS.thermometerRefreshMinutes;
   const char* tzEnv = getenv("TZ");
   switchbot::saveRtcScreensaverState(/*active=*/true, switchbot::isOneShotThermometerSleepRequested(),
@@ -1237,6 +1248,7 @@ void SleepActivity::renderThermometerSleepScreen() const {
   cfg.clockFormat = SETTINGS.clockFormat;
   cfg.deviceBatteryPct = static_cast<int>(powerManager.getBatteryPercentage());
   cfg.nowMs = millis();
+  cfg.history12h = &switchbot::getTempHistory12h();
 
   thermometer_ui::renderDashboard(renderer, reading, cfg);
   renderer.displayBuffer(kSleepClean);

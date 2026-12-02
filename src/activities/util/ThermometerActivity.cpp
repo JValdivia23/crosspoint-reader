@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
@@ -34,12 +35,23 @@ void ThermometerActivity::onEnter() {
   forceFullCleanRefresh = true;
   syncTriggeredForSession = false;
   wasUsbConnected = gpio.isUsbConnected();
+  loadedChartMac[0] = '\0';
   switchbot_history::resetStatus();
 
   // Seed with any last known reading from RTC memory so the screen isn't blank while scanning.
   const auto& rtc = switchbot::getRtcState();
   if (rtc.lastReading.valid) {
     switchbot::seedCachedReading(rtc.lastReading);
+  }
+
+  // Pre-load 12h temperature chart from SD CSV if we already know the target sensor MAC.
+  const char* initMac = SETTINGS.thermometerMac[0] ? SETTINGS.thermometerMac
+                                                   : (rtc.lastReading.valid ? rtc.lastReading.mac : nullptr);
+  if (initMac && initMac[0] != '\0') {
+    const int64_t nowEp = static_cast<int64_t>(time(nullptr));
+    switchbot_history::loadRecentHistory12h(initMac, nowEp);
+    std::strncpy(loadedChartMac, initMac, sizeof(loadedChartMac) - 1);
+    loadedChartMac[sizeof(loadedChartMac) - 1] = '\0';
   }
 
   scanStarted = switchbot::startLiveScan(SETTINGS.thermometerMac[0] ? SETTINGS.thermometerMac : nullptr);
@@ -147,6 +159,18 @@ void ThermometerActivity::loop() {
   int count = 0;
   switchbot::getSelectedReading(current, &idx, &count);
 
+  if (current.valid && current.mac[0] != '\0') {
+    const int64_t sampleEp =
+        current.updatedEpoch >= 1704067200 ? current.updatedEpoch : static_cast<int64_t>(time(nullptr));
+    if (std::strcmp(loadedChartMac, current.mac) != 0) {
+      switchbot::resetTempHistory12h(current.mac);
+      switchbot_history::loadRecentHistory12h(current.mac, sampleEp);
+      std::strncpy(loadedChartMac, current.mac, sizeof(loadedChartMac) - 1);
+      loadedChartMac[sizeof(loadedChartMac) - 1] = '\0';
+    }
+    switchbot::recordTempHistorySample(current.mac, sampleEp, current.tempC);
+  }
+
   // Auto-sync SwitchBot onboard history whenever charging on USB and we have a live sensor MAC.
   constexpr uint32_t kResyncIntervalMs = 15UL * 60UL * 1000UL;
   if (usbConnected && current.valid && current.mac[0] != '\0' && !syncingNow) {
@@ -162,6 +186,14 @@ void ThermometerActivity::loop() {
 
   const auto syncNow = switchbot_history::getSyncStatus();
   const bool syncPhaseChanged = (syncNow.phase != displayedSync.phase);
+  // Immediately refresh the 12h chart from SD CSV as soon as an onboard history sync completes.
+  if (syncPhaseChanged && syncNow.phase == switchbot_history::SyncPhase::Done && current.valid &&
+      current.mac[0] != '\0') {
+    const int64_t nowEp =
+        current.updatedEpoch >= 1704067200 ? current.updatedEpoch : static_cast<int64_t>(time(nullptr));
+    switchbot_history::loadRecentHistory12h(current.mac, nowEp);
+    switchbot::recordTempHistorySample(current.mac, nowEp, current.tempC);
+  }
   const bool syncProgressTick =
       (syncNow.phase == switchbot_history::SyncPhase::Syncing) &&
       (syncNow.fetchedCount != displayedSync.fetchedCount) && (now - lastSyncRenderMs >= 2500);
@@ -239,6 +271,7 @@ void ThermometerActivity::render(RenderLock&&) {
   cfg.sensorCount = displayedSensorCount;
   cfg.nowMs = millis();
   cfg.syncLine = syncLineBuf;
+  cfg.history12h = &switchbot::getTempHistory12h();
 
   thermometer_ui::renderDashboard(renderer, displayedReading, cfg);
 
