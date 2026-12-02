@@ -32,7 +32,6 @@
 #include "fontIds.h"
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
-#include "util/SwitchBotHistory.h"
 #include "util/SwitchBotSensor.h"
 #include "util/ThermometerRenderer.h"
 
@@ -1220,11 +1219,7 @@ void SleepActivity::renderThermometerSleepScreen() const {
       reading = rtc.lastReading;
       isCached = true;
     }
-  } else {
-    switchbot_history::record(reading);
   }
-  // SD card is already mounted before deep sleep: flush buffered readings for free.
-  switchbot_history::flushToSd();
 
   const uint8_t refreshMin = SETTINGS.thermometerRefreshMinutes == 0 ? 2 : SETTINGS.thermometerRefreshMinutes;
   const char* tzEnv = getenv("TZ");

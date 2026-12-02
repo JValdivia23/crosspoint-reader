@@ -10,6 +10,7 @@ struct SwitchBotReading {
   uint8_t humidity = 0;
   uint8_t battery = 0;
   int8_t rssi = 0;
+  uint8_t addrType = 0;
   char mac[18] = "";
   uint32_t updatedAtMs = 0;
   int64_t updatedEpoch = 0;
@@ -36,6 +37,9 @@ struct RtcScreensaverState {
 bool startLiveScan(const char* preferredMac = nullptr);
 void stopScan(bool deinitBle = true);
 bool isScanning();
+// Pause/resume passive scan around a short NimBLE GATT history sync without tearing down NimBLE.
+void pauseScanForGatt();
+void resumeScanAfterGatt();
 
 // Snapshot of currently selected sensor (or first detected if preferredMac is empty/unseen).
 bool getSelectedReading(SwitchBotReading& out, int* outIndex = nullptr, int* outCount = nullptr);

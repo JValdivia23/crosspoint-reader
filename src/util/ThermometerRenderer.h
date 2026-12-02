@@ -16,6 +16,7 @@ struct ThermometerViewConfig {
   int sensorIndex = 0;
   int sensorCount = 0;
   uint32_t nowMs = 0;            // millis() for live-mode age display
+  const char* syncLine = nullptr;  // optional history sync status line in footer
 };
 
 namespace thermometer_ui {

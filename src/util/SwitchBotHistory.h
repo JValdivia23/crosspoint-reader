@@ -1,27 +1,45 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
-
-#include "SwitchBotSensor.h"
 
 namespace switchbot_history {
 
 constexpr const char* kHistoryDir = "/thermometer";
 constexpr const char* kHistoryPath = "/thermometer/history.csv";
+constexpr const char* kSyncStatePath = "/thermometer/sync_state.txt";
 
-// Append a reading into ESP32 RTC SLOW RAM (zero SD I/O, survives deep sleep).
-// Returns true if queued (or false if reading is invalid).
-bool record(const SwitchBotReading& reading);
+enum class SyncPhase : uint8_t {
+  Idle = 0,
+  Connecting,
+  Syncing,
+  UpToDate,
+  Done,
+  Error,
+};
 
-// Number of readings currently buffered in RTC RAM waiting to be written to SD.
-uint16_t pendingCount();
+struct SyncStatus {
+  SyncPhase phase = SyncPhase::Idle;
+  uint32_t fetchedCount = 0;
+  uint32_t totalCount = 0;
+  uint32_t lastSyncedEpoch = 0;
+  char detail[48] = "";
+};
 
-// True when the RTC RAM buffer reached its sleep-flush threshold (60 samples = 2 hours at 2m cadence).
-bool shouldFlushInSleep();
+// Starts an asynchronous, read-only BLE GATT onboard-history sync from a SwitchBot
+// meter (W3400010 / Meter / Meter Plus) into /thermometer/history.csv.
+// Intended to run while in Thermometer mode AND charging on USB power.
+bool startSync(const char* mac, uint8_t addrType, int8_t batteryPct = -1, int8_t rssi = 0);
 
-// Flush all buffered RTC RAM readings to /thermometer/history.csv on the mounted SD card.
-// Safe to call when buffer is empty (no-op, zero SD I/O). Returns true on success or empty buffer.
-bool flushToSd();
+// Requests immediate cancellation and optionally waits for the sync task to exit cleanly.
+void cancelSync(bool waitForStop = true);
+
+// True while the background GATT sync task is active.
+bool isSyncing();
+
+// Thread-safe snapshot of current sync phase and progress.
+SyncStatus getSyncStatus();
+
+// Reset displayed terminal status (e.g. when switching sensors or leaving screen).
+void resetStatus();
 
 }  // namespace switchbot_history

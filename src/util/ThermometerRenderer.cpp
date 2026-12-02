@@ -347,7 +347,9 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& readin
     renderer.drawCenteredText(UI_10_FONT_ID, infoY + 52, line2, true, EpdFontFamily::REGULAR);
   }
 
-  if (cfg.sensorCount > 1 && !cfg.isScreensaver) {
+  if (cfg.syncLine && cfg.syncLine[0] != '\0') {
+    renderer.drawCenteredText(SMALL_FONT_ID, infoY + 84, cfg.syncLine, true, EpdFontFamily::BOLD);
+  } else if (cfg.sensorCount > 1 && !cfg.isScreensaver) {
     renderer.drawCenteredText(SMALL_FONT_ID, infoY + 84, "Use Up / Down to switch sensor", true,
                               EpdFontFamily::REGULAR);
   }

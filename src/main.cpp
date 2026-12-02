@@ -64,7 +64,6 @@
 #include "util/PluginEvents.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SlideSwitch.h"
-#include "util/SwitchBotHistory.h"
 #include "util/SwitchBotSensor.h"
 #include "util/ThermometerRenderer.h"
 #include "util/Timezones.h"
@@ -680,24 +679,10 @@ static void handleThermometerTimerWake() {
     fresh.hasBattery = true;
   }
 
-  // Buffer fresh reading in RTC SLOW RAM (zero SD power).
-  if (gotFresh) {
-    switchbot_history::record(fresh);
-  }
-
   // If the user pressed Power while we were scanning, abort sleep and boot reader normally.
-  // (Normal setup() will flush the RTC buffer right after Storage.begin().)
   if (gpio.isPowerButtonPhysicallyPressed()) {
     switchbot::clearRtcScreensaverActive();
     return;
-  }
-
-  // Only wake the SD card once the 60-sample (2-hour) RTC buffer is full.
-  if (switchbot_history::shouldFlushInSleep()) {
-    if (Storage.begin()) {
-      switchbot_history::flushToSd();
-      Storage.prepareForDeepSleep();
-    }
   }
 
   const bool hadPrevious = rtc.lastReading.valid;
@@ -929,9 +914,6 @@ void setup() {
   // Restore the monotonic clock floor before anything reads time() (event
   // timestamps, loan-expiry checks).
   trustedtime::init();
-  // Flush any SwitchBot thermometer readings buffered in RTC RAM while asleep
-  // (SD card is already mounted here, so this costs zero extra SD wakeups).
-  switchbot_history::flushToSd();
   bleturner::begin(pageturner::host, SETTINGS.ble);
 
   switch (wakeupReason) {

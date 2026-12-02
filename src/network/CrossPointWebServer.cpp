@@ -971,9 +971,6 @@ void CrossPointWebServer::handleDownload() const {
 }
 
 void CrossPointWebServer::handleThermometerHistory() const {
-  // Flush any pending RTC-buffered samples first so the client gets the latest rows.
-  switchbot_history::flushToSd();
-
   if (!Storage.exists(switchbot_history::kHistoryPath)) {
     server->sendHeader("X-File-Size", "0");
     server->send(200, "text/csv", "");

@@ -155,6 +155,7 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
 
     char macBuf[18];
     normalizeMac(dev->getAddress().toString().c_str(), macBuf, sizeof(macBuf));
+    const uint8_t addrType = dev->getAddress().getType();
     const int8_t rssi = static_cast<int8_t>(dev->getRSSI());
     const uint32_t nowMs = millis();
     const int64_t nowEpoch = currentEpochIfPlausible();
@@ -164,6 +165,7 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
     if (idx >= 0) {
       auto& s = g_sensors[idx];
       s.rssi = rssi;
+      s.addrType = addrType;
       if (gotTempHum) {
         s.tempC = tempC;
         s.humidity = humidity;
@@ -281,6 +283,34 @@ bool isScanning() {
   return g_scanning;
 #else
   return false;
+#endif
+}
+
+void pauseScanForGatt() {
+#if FREEINK_CAP_BLE_HID_HOST
+  if (NimBLEDevice::isInitialized()) {
+    NimBLEScan* scan = NimBLEDevice::getScan();
+    if (scan && scan->isScanning()) {
+      scan->stop();
+    }
+  }
+  g_scanning = false;
+#endif
+}
+
+void resumeScanAfterGatt() {
+#if FREEINK_CAP_BLE_HID_HOST
+  if (!NimBLEDevice::isInitialized()) return;
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  if (!scan) return;
+  scan->setScanCallbacks(&g_scanCallbacks, /*wantDuplicates=*/true);
+  scan->setActiveScan(true);
+  scan->setInterval(100);
+  scan->setWindow(99);
+  scan->setMaxResults(0);
+  if (scan->start(0, false, true)) {
+    g_scanning = true;
+  }
 #endif
 }
 
