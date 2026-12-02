@@ -31,6 +31,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     QUICK_RESUME = 6,
     TRANSPARENT_CUSTOM = 7,
     COVER_TRANSPARENT = 8,
+    THERMOMETER = 9,
     SLEEP_SCREEN_MODE_COUNT
   };
   enum SLEEP_SCREEN_COVER_MODE { FIT = 0, CROP = 1, SLEEP_SCREEN_COVER_MODE_COUNT };
@@ -438,6 +439,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     SLIDE_SWITCH_TOUCH_CONTROLS = 2,
   };
   uint8_t slideSwitchAction = SLIDE_SWITCH_FRONTLIGHT;
+  // SwitchBot BLE Thermometer settings (0 = Fahrenheit default, 1 = Celsius)
+  uint8_t thermometerUseCelsius = 0;
+  uint8_t thermometerRefreshMinutes = 2;
+  char thermometerMac[18] = "";
   // Language setting (Language enum index, default 0 = EN)
   uint8_t language = 0;
   // Keyboard layouts the user can reach, using keyboard_layouts::ALL table bits.

@@ -20,6 +20,7 @@ void forEachBaseSetting(SettingVisitor visit, void* context) {
     values[CrossPointSettings::QUICK_RESUME] = StrId::STR_QUICK_RESUME;
     values[CrossPointSettings::TRANSPARENT_CUSTOM] = StrId::STR_TRANSPARENT;
     values[CrossPointSettings::COVER_TRANSPARENT] = StrId::STR_COVER_TRANSPARENT;
+    values[CrossPointSettings::THERMOMETER] = StrId::STR_THERMOMETER;
     return values;
   }();
   static constexpr auto STATUS_BAR_CLOCK_VALUES = [] {
@@ -66,6 +67,13 @@ void forEachBaseSetting(SettingVisitor visit, void* context) {
   // applies it to every activity), so it lives in the Display category.
   emit(SettingInfo::Toggle(StrId::STR_NIGHT_MODE, &CrossPointSettings::screenInverted, "screenInverted",
                            StrId::STR_CAT_DISPLAY));
+  emit(SettingInfo::Enum(StrId::STR_THERMOMETER_UNIT, &CrossPointSettings::thermometerUseCelsius,
+                         {StrId::STR_THERMOMETER_FAHRENHEIT, StrId::STR_THERMOMETER_CELSIUS},
+                         "thermometerUseCelsius", StrId::STR_CAT_DISPLAY));
+  emit(SettingInfo::Value(StrId::STR_THERMOMETER_SLEEP_REFRESH, &CrossPointSettings::thermometerRefreshMinutes,
+                          {1, 30, 1}, "thermometerRefreshMinutes", StrId::STR_CAT_DISPLAY));
+  emit(SettingInfo::String(StrId::STR_THERMOMETER_SENSOR_MAC, &SETTINGS.thermometerMac[0],
+                           sizeof(SETTINGS.thermometerMac), "thermometerMac"));
 
   // --- Reader ---
   // Built-in font-family entry. Replaced per-call with a registry-aware

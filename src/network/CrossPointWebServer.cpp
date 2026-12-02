@@ -49,6 +49,7 @@
 #include "WifiCredentialStore.h"
 #include "WifiPowerSaveGuard.h"
 #include "activities/RenderLock.h"
+#include "util/SwitchBotHistory.h"
 #include "html/FilesPageHtml.generated.h"
 #include "html/FontsPageHtml.generated.h"
 #include "html/HomePageHtml.generated.h"
@@ -322,6 +323,7 @@ class CrossPointWebServer::RouteHandler final : public RequestHandler {
          nullptr},
 
         {"/api/status", HTTP_GET, [](S& s) { s.handleStatus(); }, nullptr},
+        {"/api/thermometer/history", HTTP_GET, [](S& s) { s.handleThermometerHistory(); }, nullptr},
         {"/api/files", HTTP_GET, [](S& s) { s.handleFileListData(); }, nullptr},
         {"/download", HTTP_GET, [](S& s) { s.handleDownload(); }, nullptr},
         {"/upload", HTTP_POST, [](S& s) { s.handleUploadPost(s.upload); }, [](S& s) { s.handleUpload(s.upload); }},
@@ -964,6 +966,49 @@ void CrossPointWebServer::handleDownload() const {
   server->setContentLength(file.size());
   server->sendHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
   server->send(200, contentType.c_str(), "");
+  streamFileToClient(file);
+  file.close();
+}
+
+void CrossPointWebServer::handleThermometerHistory() const {
+  // Flush any pending RTC-buffered samples first so the client gets the latest rows.
+  switchbot_history::flushToSd();
+
+  if (!Storage.exists(switchbot_history::kHistoryPath)) {
+    server->sendHeader("X-File-Size", "0");
+    server->send(200, "text/csv", "");
+    return;
+  }
+
+  HalFile file = Storage.open(switchbot_history::kHistoryPath);
+  if (!file) {
+    server->send(500, "text/plain", "Failed to open history file");
+    return;
+  }
+
+  const size_t totalSize = file.size();
+  size_t offset = 0;
+  if (server->hasArg("offset")) {
+    const long parsed = server->arg("offset").toInt();
+    if (parsed > 0) offset = static_cast<size_t>(parsed);
+  }
+
+  server->sendHeader("X-File-Size", String(static_cast<unsigned long>(totalSize)));
+  if (offset >= totalSize) {
+    file.close();
+    server->setContentLength(0);
+    server->send(200, "text/csv", "");
+    return;
+  }
+
+  if (offset > 0 && !file.seek(offset)) {
+    file.close();
+    server->send(500, "text/plain", "Failed to seek history file");
+    return;
+  }
+
+  server->setContentLength(totalSize - offset);
+  server->send(200, "text/csv", "");
   streamFileToClient(file);
   file.close();
 }

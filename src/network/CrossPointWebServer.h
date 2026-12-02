@@ -108,6 +108,7 @@ class CrossPointWebServer {
   void handleFileList() const;
   void handleFileListData() const;
   void handleDownload() const;
+  void handleThermometerHistory() const;
   // Streams an already-open file to the client in 4KB chunks, feeding the
   // watchdog per write and aborting cleanly (rather than looping past a dead
   // connection) if a write stalls. Caller sets headers/content-length and

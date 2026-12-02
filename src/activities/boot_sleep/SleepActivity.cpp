@@ -10,6 +10,7 @@
 #include <GfxRenderer.h>
 #include <HalDisplay.h>
 #include <HalGPIO.h>
+#include <HalPowerManager.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Memory.h>
@@ -31,6 +32,9 @@
 #include "fontIds.h"
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
+#include "util/SwitchBotHistory.h"
+#include "util/SwitchBotSensor.h"
+#include "util/ThermometerRenderer.h"
 
 namespace {
 // Metalio: B/W sleep images use the full 0xF7 waveform instead of HALF (two
@@ -733,6 +737,16 @@ void releaseSdFontCachesForDecode(const GfxRenderer& renderer) {
 void SleepActivity::onEnter() {
   Activity::onEnter();
 
+  const bool useThermometerSleep =
+      switchbot::isOneShotThermometerSleepRequested() ||
+      SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::THERMOMETER;
+
+  if (useThermometerSleep) {
+    display.setInverted(false);
+    renderer.setOrientation(GfxRenderer::Orientation::Portrait);
+    return renderThermometerSleepScreen();
+  }
+
   const bool renderQuickResume =
       SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME ||
       (fromTimeout &&
@@ -1186,5 +1200,49 @@ void SleepActivity::renderLastScreenSleepScreen() const {
 
 void SleepActivity::renderBlankSleepScreen() const {
   renderer.clearScreen();
+  renderer.displayBuffer(kSleepClean);
+}
+
+void SleepActivity::renderThermometerSleepScreen() const {
+  SwitchBotReading reading{};
+  bool gotFresh = switchbot::getRecentReading(reading, 20000);
+  bool isCached = false;
+
+  if (!gotFresh) {
+    GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
+    const char* prefMac = SETTINGS.thermometerMac[0] ? SETTINGS.thermometerMac : nullptr;
+    gotFresh = switchbot::scanOnce(prefMac, reading, 5500);
+  }
+
+  if (!gotFresh) {
+    const auto& rtc = switchbot::getRtcState();
+    if (rtc.lastReading.valid) {
+      reading = rtc.lastReading;
+      isCached = true;
+    }
+  } else {
+    switchbot_history::record(reading);
+  }
+  // SD card is already mounted before deep sleep: flush buffered readings for free.
+  switchbot_history::flushToSd();
+
+  const uint8_t refreshMin = SETTINGS.thermometerRefreshMinutes == 0 ? 2 : SETTINGS.thermometerRefreshMinutes;
+  const char* tzEnv = getenv("TZ");
+  switchbot::saveRtcScreensaverState(/*active=*/true, switchbot::isOneShotThermometerSleepRequested(),
+                                     SETTINGS.thermometerUseCelsius != 0, refreshMin, SETTINGS.clockFormat,
+                                     reading.valid ? reading.mac : SETTINGS.thermometerMac, tzEnv ? tzEnv : "", reading,
+                                     /*wakeCount=*/0);
+  switchbot::requestOneShotThermometerSleep(false);
+
+  ThermometerViewConfig cfg{};
+  cfg.useCelsius = SETTINGS.thermometerUseCelsius != 0;
+  cfg.isScreensaver = true;
+  cfg.isCachedReading = isCached;
+  cfg.refreshMinutes = refreshMin;
+  cfg.clockFormat = SETTINGS.clockFormat;
+  cfg.deviceBatteryPct = static_cast<int>(powerManager.getBatteryPercentage());
+  cfg.nowMs = millis();
+
+  thermometer_ui::renderDashboard(renderer, reading, cfg);
   renderer.displayBuffer(kSleepClean);
 }

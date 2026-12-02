@@ -29,6 +29,7 @@
 #include <builtinFonts/all.h>
 #endif
 #include <esp_heap_caps.h>
+#include <esp_sleep.h>
 #include <esp_wifi.h>
 #include <time.h>
 
@@ -63,6 +64,9 @@
 #include "util/PluginEvents.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SlideSwitch.h"
+#include "util/SwitchBotHistory.h"
+#include "util/SwitchBotSensor.h"
+#include "util/ThermometerRenderer.h"
 #include "util/Timezones.h"
 
 #if CROSSPOINT_VECTOR_FONTS
@@ -602,6 +606,10 @@ void enterDeepSleep(bool fromTimeout = false) {
   // it visible until the first useful reader or home paint replaces it.
   APP_STATE.showBootScreen = false;
 
+  // Clear any stale thermometer screensaver RTC flag; SleepActivity::onEnter()
+  // will re-arm it if Thermometer sleep screen or one-shot mode is active.
+  switchbot::clearRtcScreensaverActive();
+
   APP_STATE.saveToFile();
 
   activityManager.goToSleep(fromTimeout);
@@ -631,9 +639,113 @@ void enterDeepSleep(bool fromTimeout = false) {
   halTiltSensor.deepSleep();
   display.deepSleep();
   Storage.prepareForDeepSleep();
+  if (switchbot::isRtcScreensaverActive()) {
+    const uint64_t intervalSec = std::max<uint8_t>(1, switchbot::getRtcState().refreshMinutes) * 60ULL;
+    LOG_INF("SBT", "Arming thermometer screensaver timer wake (%llu s)", static_cast<unsigned long long>(intervalSec));
+    esp_sleep_enable_timer_wakeup(intervalSec * 1000000ULL);
+  }
   LOG_DBG("MAIN", "Entering deep sleep");
 
   powerManager.startDeepSleep(gpio, wakeOnHeldButton);
+}
+
+void enterThermometerSleep() { enterDeepSleep(false); }
+
+// Ultra-low-power periodic refresh path when waking from deep sleep on the RTC
+// timer for the SwitchBot Thermometer screensaver. Skips SD card initialization
+// completely and only wakes the e-ink panel when a reading changes or on periodic
+// clock/clean ticks. Returns only if the user pressed Power during the scan.
+static void handleThermometerTimerWake() {
+  const auto rtc = switchbot::getRtcState();
+  if (rtc.tzRule[0] != '\0') {
+    setenv("TZ", rtc.tzRule, 1);
+    tzset();
+  }
+  struct tm rtcLocal {};
+  if (halClock.localTime(rtcLocal)) {
+    trustedtime::adopt(static_cast<int64_t>(mktime(&rtcLocal)));
+  }
+
+  const uint16_t nextWake = static_cast<uint16_t>(rtc.wakeCount + 1);
+  // Halve BLE radio-on time on intermediate wakes: skip waiting for 0xFD3D battery
+  // when we already know it, refreshing battery once per hour (every 30 wakes @ 2m).
+  const bool needBattery = !rtc.lastReading.hasBattery || (nextWake % 30 == 0);
+
+  SwitchBotReading fresh{};
+  const char* prefMac = rtc.targetMac[0] ? rtc.targetMac : nullptr;
+  const bool gotFresh = switchbot::scanOnce(prefMac, fresh, 5500, needBattery);
+  if (gotFresh && !fresh.hasBattery && rtc.lastReading.hasBattery &&
+      std::strcmp(fresh.mac, rtc.lastReading.mac) == 0) {
+    fresh.battery = rtc.lastReading.battery;
+    fresh.hasBattery = true;
+  }
+
+  // Buffer fresh reading in RTC SLOW RAM (zero SD power).
+  if (gotFresh) {
+    switchbot_history::record(fresh);
+  }
+
+  // If the user pressed Power while we were scanning, abort sleep and boot reader normally.
+  // (Normal setup() will flush the RTC buffer right after Storage.begin().)
+  if (gpio.isPowerButtonPhysicallyPressed()) {
+    switchbot::clearRtcScreensaverActive();
+    return;
+  }
+
+  // Only wake the SD card once the 60-sample (2-hour) RTC buffer is full.
+  if (switchbot_history::shouldFlushInSleep()) {
+    if (Storage.begin()) {
+      switchbot_history::flushToSd();
+      Storage.prepareForDeepSleep();
+    }
+  }
+
+  const bool hadPrevious = rtc.lastReading.valid;
+  const SwitchBotReading shown = gotFresh ? fresh : rtc.lastReading;
+  const bool isCached = !gotFresh && hadPrevious;
+  const bool valueChanged = gotFresh && !fresh.roughlyEquals(rtc.lastReading);
+  const bool periodicClockOrCleanTick = (nextWake % 10 == 0);
+  const bool shouldRepaint = valueChanged || (!hadPrevious && gotFresh) || (shown.valid && periodicClockOrCleanTick);
+
+  if (shouldRepaint) {
+#if !FREEINK_MCU_C3
+    freeink::applyXteinkDisplayController();
+#endif
+    display.begin(/*seamless=*/true);
+    display.setInverted(false);
+    renderer.begin();
+    renderer.setOrientation(GfxRenderer::Orientation::Portrait);
+    if (fontDecompressor.init()) {
+      fontCacheManager.setFontDecompressor(&fontDecompressor);
+      renderer.setFontCacheManager(&fontCacheManager);
+    }
+    renderer.insertFont(NOTOSANS_14_FONT_ID, notosans14FontFamily);
+    renderer.insertFont(UI_10_FONT_ID, ui10FontFamily);
+    renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
+    renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
+
+    ThermometerViewConfig cfg{};
+    cfg.useCelsius = rtc.useCelsius;
+    cfg.isScreensaver = true;
+    cfg.isCachedReading = isCached;
+    cfg.refreshMinutes = rtc.refreshMinutes == 0 ? 2 : rtc.refreshMinutes;
+    cfg.clockFormat = rtc.clockFormat;
+    cfg.deviceBatteryPct = static_cast<int>(powerManager.getBatteryPercentage());
+    cfg.nowMs = millis();
+
+    thermometer_ui::renderDashboard(renderer, shown, cfg);
+    const HalDisplay::RefreshMode mode =
+        (!hadPrevious || (nextWake % 10 == 0)) ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
+    renderer.displayBuffer(mode);
+    display.deepSleep();
+  }
+
+  switchbot::saveRtcScreensaverState(/*active=*/true, rtc.oneShot, rtc.useCelsius, rtc.refreshMinutes, rtc.clockFormat,
+                                     shown.valid ? shown.mac : rtc.targetMac, rtc.tzRule, shown, nextWake);
+
+  const uint64_t intervalSec = std::max<uint8_t>(1, rtc.refreshMinutes) * 60ULL;
+  esp_sleep_enable_timer_wakeup(intervalSec * 1000000ULL);
+  powerManager.startDeepSleep(gpio, false);
 }
 
 void setupDisplayAndFonts(bool seamless = false) {
@@ -750,6 +862,12 @@ void setup() {
   halTiltSensor.begin();
   halClock.begin();
 
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER && switchbot::isRtcScreensaverActive()) {
+    handleThermometerTimerWake();
+  } else {
+    switchbot::clearRtcScreensaverActive();
+  }
+
 #if FREEINK_DEVICE_X4 || FREEINK_DEVICE_X3
   LOG_INF("MAIN", "Hardware detect: %s", gpio.deviceIsX3() ? "X3" : "X4");
 #else
@@ -811,6 +929,9 @@ void setup() {
   // Restore the monotonic clock floor before anything reads time() (event
   // timestamps, loan-expiry checks).
   trustedtime::init();
+  // Flush any SwitchBot thermometer readings buffered in RTC RAM while asleep
+  // (SD card is already mounted here, so this costs zero extra SD wakeups).
+  switchbot_history::flushToSd();
   bleturner::begin(pageturner::host, SETTINGS.ble);
 
   switch (wakeupReason) {
