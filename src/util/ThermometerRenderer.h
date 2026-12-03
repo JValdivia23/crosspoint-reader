@@ -10,7 +10,7 @@ struct ThermometerViewConfig {
   bool useCelsius = false;       // false = degF (default), true = degC
   bool isScreensaver = false;    // true = sleep screensaver chrome, false = live app chrome
   bool isCachedReading = false;  // true if wake missed BLE and fell back to previous reading
-  uint8_t refreshMinutes = 60;   // screensaver refresh cadence in minutes
+  uint8_t refreshMinutes = 2;    // screensaver refresh cadence in minutes
   uint8_t clockFormat = 0;       // 0 = 24h, 1 = 12h
   int deviceBatteryPct = -1;     // X4 Classic's own battery (-1 = hide)
   int sensorIndex = 0;

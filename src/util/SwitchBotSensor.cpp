@@ -284,7 +284,9 @@ void ensureRtcValid() {
   if (g_rtcBlob.magic != kRtcMagic) {
     g_rtcBlob = RawRtcBlob{};
     g_rtcBlob.magic = kRtcMagic;
-    g_rtcBlob.state.refreshMinutes = 60;
+    g_rtcBlob.state.refreshMinutes = 2;
+    g_rtcBlob.state.lastDeviceBatteryPct = -1;
+    g_rtcBlob.state.lastWasCached = false;
   }
 }
 
@@ -541,14 +543,16 @@ const RtcScreensaverState& getRtcState() {
 
 void saveRtcScreensaverState(bool active, bool oneShot, bool useCelsius, uint8_t refreshMinutes, uint8_t clockFormat,
                              const char* targetMac, const char* tzRule, const SwitchBotReading& reading,
-                             uint16_t wakeCount) {
+                             uint16_t wakeCount, int16_t deviceBatteryPct, bool wasCached) {
   g_rtcBlob.magic = kRtcMagic;
   auto& s = g_rtcBlob.state;
   s.active = active;
   s.oneShot = oneShot;
   s.useCelsius = useCelsius;
-  s.refreshMinutes = refreshMinutes < 10 ? 60 : refreshMinutes;
+  s.refreshMinutes = refreshMinutes == 0 ? 2 : refreshMinutes;
   s.clockFormat = clockFormat;
+  s.lastWasCached = wasCached;
+  s.lastDeviceBatteryPct = deviceBatteryPct;
   s.wakeCount = wakeCount;
   if (targetMac) {
     std::strncpy(s.targetMac, targetMac, sizeof(s.targetMac) - 1);

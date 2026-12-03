@@ -44,8 +44,10 @@ struct RtcScreensaverState {
   bool active = false;
   bool oneShot = false;
   bool useCelsius = false;
-  uint8_t refreshMinutes = 60;
+  uint8_t refreshMinutes = 2;
   uint8_t clockFormat = 0;
+  bool lastWasCached = false;
+  int16_t lastDeviceBatteryPct = -1;
   uint16_t wakeCount = 0;
   char targetMac[18] = "";
   char tzRule[64] = "";
@@ -78,7 +80,7 @@ bool isRtcScreensaverActive();
 const RtcScreensaverState& getRtcState();
 void saveRtcScreensaverState(bool active, bool oneShot, bool useCelsius, uint8_t refreshMinutes, uint8_t clockFormat,
                              const char* targetMac, const char* tzRule, const SwitchBotReading& reading,
-                             uint16_t wakeCount);
+                             uint16_t wakeCount, int16_t deviceBatteryPct = -1, bool wasCached = false);
 void clearRtcScreensaverActive();
 
 // RTC-backed 12-hour temperature sparkline buffer (survives deep sleep with zero SD I/O).

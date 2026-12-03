@@ -1232,12 +1232,13 @@ void SleepActivity::renderThermometerSleepScreen() const {
     switchbot::recordTempHistorySample(reading.mac, nowEp, reading.tempC);
   }
 
-  const uint8_t refreshMin = SETTINGS.thermometerRefreshMinutes < 10 ? 60 : SETTINGS.thermometerRefreshMinutes;
+  const uint8_t refreshMin = SETTINGS.thermometerRefreshMinutes == 0 ? 2 : SETTINGS.thermometerRefreshMinutes;
+  const int devBatPct = static_cast<int>(powerManager.getBatteryPercentage());
   const char* tzEnv = getenv("TZ");
   switchbot::saveRtcScreensaverState(/*active=*/true, switchbot::isOneShotThermometerSleepRequested(),
                                      SETTINGS.thermometerUseCelsius != 0, refreshMin, SETTINGS.clockFormat,
                                      reading.valid ? reading.mac : SETTINGS.thermometerMac, tzEnv ? tzEnv : "", reading,
-                                     /*wakeCount=*/0);
+                                     /*wakeCount=*/0, static_cast<int16_t>(devBatPct), isCached);
   switchbot::requestOneShotThermometerSleep(false);
 
   ThermometerViewConfig cfg{};
@@ -1246,7 +1247,7 @@ void SleepActivity::renderThermometerSleepScreen() const {
   cfg.isCachedReading = isCached;
   cfg.refreshMinutes = refreshMin;
   cfg.clockFormat = SETTINGS.clockFormat;
-  cfg.deviceBatteryPct = static_cast<int>(powerManager.getBatteryPercentage());
+  cfg.deviceBatteryPct = devBatPct;
   cfg.nowMs = millis();
   cfg.history12h = &switchbot::getTempHistory12h();
 

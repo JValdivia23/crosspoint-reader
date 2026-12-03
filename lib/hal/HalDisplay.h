@@ -60,6 +60,9 @@ class HalDisplay {
                  bool fromProgmem = false) const;
 
   void displayBuffer(RefreshMode mode = RefreshMode::FAST_REFRESH, bool turnOffScreen = false);
+  // Seed controller OLD-frame RAM from the current framebuffer so the very next
+  // FAST_REFRESH after deep sleep diffs cleanly against the on-glass image without flashing.
+  void seedPreviousFrameFromBuffer();
   // Non-blocking refresh (shadow-free): starts the panel waveform and returns
   // while the panel refreshes on its own. The framebuffer must stay untouched
   // until waitRefreshComplete(), and the caller must rebuild the differential
