@@ -44,7 +44,7 @@ struct RtcScreensaverState {
   bool active = false;
   bool oneShot = false;
   bool useCelsius = false;
-  uint8_t refreshMinutes = 2;
+  uint8_t refreshMinutes = 60;
   uint8_t clockFormat = 0;
   uint16_t wakeCount = 0;
   char targetMac[18] = "";

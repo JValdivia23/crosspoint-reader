@@ -264,7 +264,7 @@ void ThermometerActivity::render(RenderLock&&) {
   cfg.useCelsius = SETTINGS.thermometerUseCelsius != 0;
   cfg.isScreensaver = false;
   cfg.isCachedReading = false;
-  cfg.refreshMinutes = SETTINGS.thermometerRefreshMinutes == 0 ? 2 : SETTINGS.thermometerRefreshMinutes;
+  cfg.refreshMinutes = SETTINGS.thermometerRefreshMinutes < 10 ? 60 : SETTINGS.thermometerRefreshMinutes;
   cfg.clockFormat = SETTINGS.clockFormat;
   cfg.deviceBatteryPct = static_cast<int>(powerManager.getBatteryPercentage());
   cfg.sensorIndex = displayedSensorIdx;

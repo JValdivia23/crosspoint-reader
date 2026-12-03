@@ -361,7 +361,11 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& readin
 
   char modeBadge[24];
   if (cfg.isScreensaver) {
-    std::snprintf(modeBadge, sizeof(modeBadge), "SLEEP %um", static_cast<unsigned>(cfg.refreshMinutes));
+    if (cfg.refreshMinutes >= 60 && (cfg.refreshMinutes % 60 == 0)) {
+      std::snprintf(modeBadge, sizeof(modeBadge), "SLEEP %uh", static_cast<unsigned>(cfg.refreshMinutes / 60));
+    } else {
+      std::snprintf(modeBadge, sizeof(modeBadge), "SLEEP %um", static_cast<unsigned>(cfg.refreshMinutes));
+    }
   } else {
     std::snprintf(modeBadge, sizeof(modeBadge), "LIVE");
   }
@@ -510,8 +514,15 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& readin
   // --- Bottom Hint (Screensaver Mode) ---
   if (cfg.isScreensaver) {
     char hint[72];
-    std::snprintf(hint, sizeof(hint), "Auto-updates every %u min  •  Press Power to wake",
-                  static_cast<unsigned>(cfg.refreshMinutes));
+    if (cfg.refreshMinutes == 60) {
+      std::snprintf(hint, sizeof(hint), "Auto-updates every hour  •  Press Power to wake");
+    } else if (cfg.refreshMinutes > 60 && (cfg.refreshMinutes % 60 == 0)) {
+      std::snprintf(hint, sizeof(hint), "Auto-updates every %u hours  •  Press Power to wake",
+                    static_cast<unsigned>(cfg.refreshMinutes / 60));
+    } else {
+      std::snprintf(hint, sizeof(hint), "Auto-updates every %u min  •  Press Power to wake",
+                    static_cast<unsigned>(cfg.refreshMinutes));
+    }
     renderer.drawCenteredText(UI_10_FONT_ID, H - 42, hint, true, EpdFontFamily::REGULAR);
   }
 }

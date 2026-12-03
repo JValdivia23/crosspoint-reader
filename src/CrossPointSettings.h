@@ -441,7 +441,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t slideSwitchAction = SLIDE_SWITCH_FRONTLIGHT;
   // SwitchBot BLE Thermometer settings (0 = Fahrenheit default, 1 = Celsius)
   uint8_t thermometerUseCelsius = 0;
-  uint8_t thermometerRefreshMinutes = 2;
+  uint8_t thermometerRefreshMinutes = 60;
   char thermometerMac[18] = "";
   // Language setting (Language enum index, default 0 = EN)
   uint8_t language = 0;

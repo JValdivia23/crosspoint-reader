@@ -1232,7 +1232,7 @@ void SleepActivity::renderThermometerSleepScreen() const {
     switchbot::recordTempHistorySample(reading.mac, nowEp, reading.tempC);
   }
 
-  const uint8_t refreshMin = SETTINGS.thermometerRefreshMinutes == 0 ? 2 : SETTINGS.thermometerRefreshMinutes;
+  const uint8_t refreshMin = SETTINGS.thermometerRefreshMinutes < 10 ? 60 : SETTINGS.thermometerRefreshMinutes;
   const char* tzEnv = getenv("TZ");
   switchbot::saveRtcScreensaverState(/*active=*/true, switchbot::isOneShotThermometerSleepRequested(),
                                      SETTINGS.thermometerUseCelsius != 0, refreshMin, SETTINGS.clockFormat,

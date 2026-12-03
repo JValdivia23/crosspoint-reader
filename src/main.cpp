@@ -639,8 +639,13 @@ void enterDeepSleep(bool fromTimeout = false) {
   display.deepSleep();
   Storage.prepareForDeepSleep();
   if (switchbot::isRtcScreensaverActive()) {
-    const uint64_t intervalSec = std::max<uint8_t>(1, switchbot::getRtcState().refreshMinutes) * 60ULL;
-    LOG_INF("SBT", "Arming thermometer screensaver timer wake (%llu s)", static_cast<unsigned long long>(intervalSec));
+    const uint8_t displayRefreshMin =
+        switchbot::getRtcState().refreshMinutes < 10 ? 60 : switchbot::getRtcState().refreshMinutes;
+    // Wake silently every 10 min to keep the 12h RTC chart smooth; only repaint e-ink every displayRefreshMin.
+    const uint8_t wakeStepMin = std::min<uint8_t>(10, displayRefreshMin);
+    const uint64_t intervalSec = static_cast<uint64_t>(wakeStepMin) * 60ULL;
+    LOG_INF("SBT", "Arming thermometer screensaver timer wake (%llu s step, %u min repaint)",
+            static_cast<unsigned long long>(intervalSec), static_cast<unsigned>(displayRefreshMin));
     esp_sleep_enable_timer_wakeup(intervalSec * 1000000ULL);
   }
   LOG_DBG("MAIN", "Entering deep sleep");
@@ -665,10 +670,15 @@ static void handleThermometerTimerWake() {
     trustedtime::adopt(static_cast<int64_t>(mktime(&rtcLocal)));
   }
 
+  const uint8_t displayRefreshMin = rtc.refreshMinutes < 10 ? 60 : rtc.refreshMinutes;
+  const uint8_t wakeStepMin = std::min<uint8_t>(10, displayRefreshMin);
+  const uint16_t wakesPerRepaint =
+      static_cast<uint16_t>(std::max<int>(1, (displayRefreshMin + wakeStepMin - 1) / wakeStepMin));
+
   const uint16_t nextWake = static_cast<uint16_t>(rtc.wakeCount + 1);
-  // Halve BLE radio-on time on intermediate wakes: skip waiting for 0xFD3D battery
-  // when we already know it, refreshing battery once per hour (every 30 wakes @ 2m).
-  const bool needBattery = !rtc.lastReading.hasBattery || (nextWake % 30 == 0);
+  const bool isRepaintTick = (nextWake % wakesPerRepaint == 0);
+  // Refresh sensor battery on every screen-repaint wake (e.g. hourly) or if battery wasn't seen yet.
+  const bool needBattery = !rtc.lastReading.hasBattery || isRepaintTick;
 
   if (rtc.lastReading.valid && rtc.lastReading.hasBattery) {
     switchbot::seedCachedReading(rtc.lastReading);
@@ -697,9 +707,9 @@ static void handleThermometerTimerWake() {
   const bool hadPrevious = rtc.lastReading.valid;
   const SwitchBotReading shown = gotFresh ? fresh : rtc.lastReading;
   const bool isCached = !gotFresh && hadPrevious;
-  // Repaint on every wake that received a fresh BLE reading so both temperature/humidity
-  // and the "Updated HH:MM" timestamp stay live every 2 minutes.
-  const bool shouldRepaint = gotFresh;
+  // Repaint the e-ink screen only on the scheduled display cadence (default: once every 60 min),
+  // or immediately if we slept before receiving our very first reading.
+  const bool shouldRepaint = (isRepaintTick && shown.valid) || (!hadPrevious && gotFresh);
 
   if (shouldRepaint) {
 #if !FREEINK_MCU_C3
@@ -722,7 +732,7 @@ static void handleThermometerTimerWake() {
     cfg.useCelsius = rtc.useCelsius;
     cfg.isScreensaver = true;
     cfg.isCachedReading = isCached;
-    cfg.refreshMinutes = rtc.refreshMinutes == 0 ? 2 : rtc.refreshMinutes;
+    cfg.refreshMinutes = displayRefreshMin;
     cfg.clockFormat = rtc.clockFormat;
     cfg.deviceBatteryPct = static_cast<int>(powerManager.getBatteryPercentage());
     cfg.nowMs = millis();
@@ -733,10 +743,10 @@ static void handleThermometerTimerWake() {
     display.deepSleep();
   }
 
-  switchbot::saveRtcScreensaverState(/*active=*/true, rtc.oneShot, rtc.useCelsius, rtc.refreshMinutes, rtc.clockFormat,
+  switchbot::saveRtcScreensaverState(/*active=*/true, rtc.oneShot, rtc.useCelsius, displayRefreshMin, rtc.clockFormat,
                                      shown.valid ? shown.mac : rtc.targetMac, rtc.tzRule, shown, nextWake);
 
-  const uint64_t intervalSec = std::max<uint8_t>(1, rtc.refreshMinutes) * 60ULL;
+  const uint64_t intervalSec = static_cast<uint64_t>(wakeStepMin) * 60ULL;
   esp_sleep_enable_timer_wakeup(intervalSec * 1000000ULL);
   powerManager.startDeepSleep(gpio, false);
 }

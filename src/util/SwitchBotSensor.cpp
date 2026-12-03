@@ -284,7 +284,7 @@ void ensureRtcValid() {
   if (g_rtcBlob.magic != kRtcMagic) {
     g_rtcBlob = RawRtcBlob{};
     g_rtcBlob.magic = kRtcMagic;
-    g_rtcBlob.state.refreshMinutes = 2;
+    g_rtcBlob.state.refreshMinutes = 60;
   }
 }
 
@@ -547,7 +547,7 @@ void saveRtcScreensaverState(bool active, bool oneShot, bool useCelsius, uint8_t
   s.active = active;
   s.oneShot = oneShot;
   s.useCelsius = useCelsius;
-  s.refreshMinutes = refreshMinutes == 0 ? 2 : refreshMinutes;
+  s.refreshMinutes = refreshMinutes < 10 ? 60 : refreshMinutes;
   s.clockFormat = clockFormat;
   s.wakeCount = wakeCount;
   if (targetMac) {
