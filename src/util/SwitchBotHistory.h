@@ -22,6 +22,7 @@ struct SyncStatus {
   uint32_t fetchedCount = 0;
   uint32_t totalCount = 0;
   uint32_t lastSyncedEpoch = 0;
+  char mac[18] = "";
   char detail[48] = "";
 };
 
@@ -42,9 +43,9 @@ SyncStatus getSyncStatus();
 // Reset displayed terminal status (e.g. when switching sensors or leaving screen).
 void resetStatus();
 
-// Fast tail-read of /thermometer/history.csv to backfill the last 12 hours for `mac`
-// into the RTC sparkline buffer (safe to call only when SD card is mounted).
-// Returns number of CSV rows merged.
-int loadRecentHistory12h(const char* mac, int64_t nowEpoch);
+// Fast single-pass tail-read of /thermometer/history.csv to backfill the last 12 hours
+// for up to two sensors (slot 0 = mac0, slot 1 = mac1) into RTC sparkline buffers.
+// Safe to call only when SD card is mounted. Returns total CSV rows merged.
+int loadRecentHistory12hPair(const char* mac0, const char* mac1, int64_t nowEpoch);
 
 }  // namespace switchbot_history

@@ -29,8 +29,8 @@ bool SwitchBotReading::roughlyEquals(const SwitchBotReading& other) const {
 namespace switchbot {
 namespace {
 
-constexpr uint32_t kRtcMagic = 0x53425448;       // "SBTH"
-constexpr uint32_t kRtcChartMagic = 0x53424348;  // "SBCH"
+constexpr uint32_t kRtcMagic = 0x53425449;       // "SBTI" (v2 dual-sensor RTC state)
+constexpr uint32_t kRtcChartMagic = 0x53424349;  // "SBCI" (v2 dual-slot 12h chart)
 constexpr int kMaxSensors = 8;
 
 struct RawRtcBlob {
@@ -40,7 +40,7 @@ struct RawRtcBlob {
 
 struct RawRtcChartBlob {
   uint32_t magic;
-  SwitchBotTempHistory12h chart;
+  SwitchBotTempHistory12h charts[kThermometerSlots];
 };
 
 RTC_DATA_ATTR RawRtcBlob g_rtcBlob = {};
@@ -61,8 +61,8 @@ struct SensorSlot {
 portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 SensorSlot g_sensors[kMaxSensors] = {};
 int g_sensorCount = 0;
-int g_selectedIdx = 0;
 char g_preferredMac[18] = "";
+char g_preferredMac2[18] = "";
 bool g_scanning = false;
 bool g_weInitializedBle = false;
 
@@ -131,8 +131,6 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
     uint8_t battery = 0;
 
     // 1. Check Service Data 0xFD3D (authoritative SwitchBot device model + battery).
-    // Non-thermometer SwitchBot devices (locks, hubs, motion sensors) also use 0x0969
-    // with timestamps/flags in bytes 8..12, so we MUST gate on 0xFD3D model bytes:
     //   0x77 ('w') = Outdoor Meter (W3400010)
     //   0x54 ('T') = Meter
     //   0x69 ('i') = Meter Plus
@@ -223,7 +221,7 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
         slot.pendingHum = humidity;
         slot.hasPendingTemp = true;
       }
-      // Only expose as a valid thermometer reading once 0xFD3D has confirmed this MAC is a Meter!
+      // Only expose as a valid thermometer reading once 0xFD3D has confirmed this MAC is a Meter.
       if (slot.isConfirmedMeter && slot.hasPendingTemp) {
         s.tempC = slot.pendingTempC;
         s.humidity = slot.pendingHum;
@@ -246,36 +244,58 @@ int countConfirmedValidLocked() {
   return n;
 }
 
-int resolveSelectedIndexLocked() {
-  if (g_sensorCount <= 0) return -1;
-  if (g_preferredMac[0] != '\0') {
-    for (int i = 0; i < g_sensorCount; ++i) {
-      if (g_sensors[i].isConfirmedMeter && g_sensors[i].reading.valid &&
-          std::strcmp(g_sensors[i].reading.mac, g_preferredMac) == 0) {
-        g_selectedIdx = i;
-        return i;
-      }
+int findValidByMacLocked(const char* mac, int excludeIdx = -1) {
+  if (!mac || mac[0] == '\0') return -1;
+  for (int i = 0; i < g_sensorCount; ++i) {
+    if (i == excludeIdx) continue;
+    if (g_sensors[i].isConfirmedMeter && g_sensors[i].reading.valid &&
+        std::strcmp(g_sensors[i].reading.mac, mac) == 0) {
+      return i;
     }
   }
-  if (g_selectedIdx >= 0 && g_selectedIdx < g_sensorCount && g_sensors[g_selectedIdx].isConfirmedMeter &&
-      g_sensors[g_selectedIdx].reading.valid) {
-    return g_selectedIdx;
-  }
-  // Pick the strongest-RSSI confirmed meter by default.
+  return -1;
+}
+
+int findStrongestValidLocked(int excludeIdx = -1, const char* avoidMac = nullptr) {
   int bestIdx = -1;
   int8_t bestRssi = -128;
   for (int i = 0; i < g_sensorCount; ++i) {
-    if (g_sensors[i].isConfirmedMeter && g_sensors[i].reading.valid) {
-      if (bestIdx < 0 || g_sensors[i].reading.rssi > bestRssi) {
-        bestIdx = i;
-        bestRssi = g_sensors[i].reading.rssi;
-      }
+    if (i == excludeIdx) continue;
+    if (!g_sensors[i].isConfirmedMeter || !g_sensors[i].reading.valid) continue;
+    if (avoidMac && avoidMac[0] != '\0' && std::strcmp(g_sensors[i].reading.mac, avoidMac) == 0) continue;
+    if (bestIdx < 0 || g_sensors[i].reading.rssi > bestRssi) {
+      bestIdx = i;
+      bestRssi = g_sensors[i].reading.rssi;
     }
   }
-  if (bestIdx >= 0) {
-    g_selectedIdx = bestIdx;
-  }
   return bestIdx;
+}
+
+// Resolves primary (Indoor) and secondary (Outdoor) sensor indices without crossing preferred MACs.
+void resolveSensorPairLocked(int& outPrimaryIdx, int& outSecondaryIdx) {
+  outPrimaryIdx = -1;
+  outSecondaryIdx = -1;
+  if (g_sensorCount <= 0) return;
+
+  // 1. Try explicit preferred MACs first so Indoor never accidentally claims Outdoor's MAC.
+  outPrimaryIdx = findValidByMacLocked(g_preferredMac);
+  outSecondaryIdx = findValidByMacLocked(g_preferredMac2, outPrimaryIdx);
+
+  // 2. Fill primary with strongest unassigned meter if not pinned (or pinned MAC isn't set).
+  if (outPrimaryIdx < 0 && g_preferredMac[0] == '\0') {
+    outPrimaryIdx = findStrongestValidLocked(outSecondaryIdx, g_preferredMac2);
+    if (outPrimaryIdx < 0) {
+      outPrimaryIdx = findStrongestValidLocked(outSecondaryIdx);
+    }
+  }
+
+  // 3. Fill secondary with strongest remaining meter (avoiding primary's pinned MAC).
+  if (outSecondaryIdx < 0) {
+    outSecondaryIdx = findStrongestValidLocked(outPrimaryIdx, g_preferredMac);
+  }
+
+  // 4. Fallback: if primary was pinned to a MAC not yet heard, and secondary didn't claim a meter,
+  // leave primary empty (so caller falls back to RTC cache for primary rather than putting Outdoor in slot 0).
 }
 
 #endif  // FREEINK_CAP_BLE_HID_HOST
@@ -287,15 +307,37 @@ void ensureRtcValid() {
     g_rtcBlob.state.refreshMinutes = 2;
     g_rtcBlob.state.lastDeviceBatteryPct = -1;
     g_rtcBlob.state.lastWasCached = false;
+    g_rtcBlob.state.lastWasCached2 = false;
+  }
+}
+
+void initEmptyChart(SwitchBotTempHistory12h& c, const char* mac) {
+  std::memset(&c, 0, sizeof(c));
+  if (mac && mac[0] != '\0') {
+    std::strncpy(c.mac, mac, sizeof(c.mac) - 1);
+    c.mac[sizeof(c.mac) - 1] = '\0';
+  }
+  for (int i = 0; i < kChartBucketCount; ++i) {
+    c.tempTenthsC[i] = kChartEmptySample;
+  }
+}
+
+void ensureChartValid() {
+  if (g_rtcChartBlob.magic != kRtcChartMagic) {
+    g_rtcChartBlob.magic = kRtcChartMagic;
+    for (int s = 0; s < kThermometerSlots; ++s) {
+      initEmptyChart(g_rtcChartBlob.charts[s], nullptr);
+    }
   }
 }
 
 }  // namespace
 
-bool startLiveScan(const char* preferredMac) {
+bool startLiveScan(const char* preferredMac, const char* preferredMac2) {
 #if FREEINK_CAP_BLE_HID_HOST
   taskENTER_CRITICAL(&g_mux);
   normalizeMac(preferredMac, g_preferredMac, sizeof(g_preferredMac));
+  normalizeMac(preferredMac2, g_preferredMac2, sizeof(g_preferredMac2));
   taskEXIT_CRITICAL(&g_mux);
 
   if (!NimBLEDevice::isInitialized()) {
@@ -323,11 +365,12 @@ bool startLiveScan(const char* preferredMac) {
     return false;
   }
   g_scanning = true;
-  LOG_INF("SBT", "SwitchBot live BLE scan started (preferred=%s)",
-          g_preferredMac[0] ? g_preferredMac : "auto");
+  LOG_INF("SBT", "SwitchBot live BLE scan started (in=%s out=%s)",
+          g_preferredMac[0] ? g_preferredMac : "auto", g_preferredMac2[0] ? g_preferredMac2 : "auto");
   return true;
 #else
   (void)preferredMac;
+  (void)preferredMac2;
   return false;
 #endif
 }
@@ -387,71 +430,74 @@ void resumeScanAfterGatt() {
 #endif
 }
 
-bool getSelectedReading(SwitchBotReading& out, int* outIndex, int* outCount) {
+bool getSensorPair(SwitchBotReading& outPrimary, SwitchBotReading& outSecondary, int* outCount) {
 #if FREEINK_CAP_BLE_HID_HOST
   taskENTER_CRITICAL(&g_mux);
   const int count = countConfirmedValidLocked();
-  const int idx = resolveSelectedIndexLocked();
-  int confirmedPos = 0;
-  bool hasValid = false;
-  if (idx >= 0 && idx < g_sensorCount && g_sensors[idx].isConfirmedMeter && g_sensors[idx].reading.valid) {
-    out = g_sensors[idx].reading;
-    hasValid = true;
-    for (int i = 0; i < idx; ++i) {
-      if (g_sensors[i].isConfirmedMeter && g_sensors[i].reading.valid) ++confirmedPos;
-    }
+  int idx0 = -1;
+  int idx1 = -1;
+  resolveSensorPairLocked(idx0, idx1);
+  if (idx0 >= 0 && idx0 < g_sensorCount) {
+    outPrimary = g_sensors[idx0].reading;
   } else {
-    out = SwitchBotReading{};
+    outPrimary = SwitchBotReading{};
+  }
+  if (idx1 >= 0 && idx1 < g_sensorCount) {
+    outSecondary = g_sensors[idx1].reading;
+  } else {
+    outSecondary = SwitchBotReading{};
   }
   taskEXIT_CRITICAL(&g_mux);
-  if (outIndex) *outIndex = confirmedPos;
   if (outCount) *outCount = count;
-  return hasValid;
+  return outPrimary.valid || outSecondary.valid;
 #else
-  out = SwitchBotReading{};
-  if (outIndex) *outIndex = 0;
+  outPrimary = SwitchBotReading{};
+  outSecondary = SwitchBotReading{};
   if (outCount) *outCount = 0;
   return false;
 #endif
 }
 
-bool cycleSelectedDevice(int delta, char* outMac, size_t outMacCap) {
+bool swapSensorPair(char* outPrimaryMac, size_t cap0, char* outSecondaryMac, size_t cap1) {
 #if FREEINK_CAP_BLE_HID_HOST
   taskENTER_CRITICAL(&g_mux);
-  int validIndices[kMaxSensors];
-  int validCount = 0;
-  int currentPos = 0;
-  for (int i = 0; i < g_sensorCount; ++i) {
-    if (g_sensors[i].isConfirmedMeter && g_sensors[i].reading.valid) {
-      if (i == g_selectedIdx) currentPos = validCount;
-      validIndices[validCount++] = i;
-    }
-  }
-  if (validCount <= 1) {
+  int idx0 = -1;
+  int idx1 = -1;
+  resolveSensorPairLocked(idx0, idx1);
+  if (idx0 < 0 || idx1 < 0) {
     taskEXIT_CRITICAL(&g_mux);
     return false;
   }
-  const int nextPos = (currentPos + validCount + (delta >= 0 ? 1 : -1)) % validCount;
-  g_selectedIdx = validIndices[nextPos];
-  std::strncpy(g_preferredMac, g_sensors[g_selectedIdx].reading.mac, sizeof(g_preferredMac) - 1);
+  char mac0[18] = "";
+  char mac1[18] = "";
+  std::strncpy(mac0, g_sensors[idx0].reading.mac, sizeof(mac0) - 1);
+  std::strncpy(mac1, g_sensors[idx1].reading.mac, sizeof(mac1) - 1);
+  std::strncpy(g_preferredMac, mac1, sizeof(g_preferredMac) - 1);
   g_preferredMac[sizeof(g_preferredMac) - 1] = '\0';
-  if (outMac && outMacCap > 0) {
-    std::strncpy(outMac, g_preferredMac, outMacCap - 1);
-    outMac[outMacCap - 1] = '\0';
+  std::strncpy(g_preferredMac2, mac0, sizeof(g_preferredMac2) - 1);
+  g_preferredMac2[sizeof(g_preferredMac2) - 1] = '\0';
+  if (outPrimaryMac && cap0 > 0) {
+    std::strncpy(outPrimaryMac, g_preferredMac, cap0 - 1);
+    outPrimaryMac[cap0 - 1] = '\0';
+  }
+  if (outSecondaryMac && cap1 > 0) {
+    std::strncpy(outSecondaryMac, g_preferredMac2, cap1 - 1);
+    outSecondaryMac[cap1 - 1] = '\0';
   }
   taskEXIT_CRITICAL(&g_mux);
   return true;
 #else
-  (void)delta;
-  (void)outMac;
-  (void)outMacCap;
+  (void)outPrimaryMac;
+  (void)cap0;
+  (void)outSecondaryMac;
+  (void)cap1;
   return false;
 #endif
 }
 
 void seedCachedReading(const SwitchBotReading& reading) {
 #if FREEINK_CAP_BLE_HID_HOST
-  if (!reading.valid || !reading.hasBattery || reading.mac[0] == '\0') return;
+  if (!reading.valid || reading.mac[0] == '\0') return;
   char macBuf[18];
   normalizeMac(reading.mac, macBuf, sizeof(macBuf));
   taskENTER_CRITICAL(&g_mux);
@@ -459,7 +505,7 @@ void seedCachedReading(const SwitchBotReading& reading) {
   if (idx >= 0 && !g_sensors[idx].reading.valid) {
     g_sensors[idx].isConfirmedMeter = true;
     g_sensors[idx].reading = reading;
-    // Clear previous-boot millis() timestamp so scanOnce() never mistakes seeded RTC data for a fresh packet.
+    // Clear previous-boot millis() timestamp so scanOncePair() never mistakes seeded RTC data for a fresh packet.
     g_sensors[idx].reading.updatedAtMs = 0;
     std::strncpy(g_sensors[idx].reading.mac, macBuf, sizeof(g_sensors[idx].reading.mac) - 1);
   }
@@ -469,18 +515,29 @@ void seedCachedReading(const SwitchBotReading& reading) {
 #endif
 }
 
-bool getRecentReading(SwitchBotReading& out, uint32_t maxAgeMs) {
-  SwitchBotReading r{};
-  if (!getSelectedReading(r)) return false;
-  if (r.updatedAtMs == 0) return false;
-  if (millis() - r.updatedAtMs > maxAgeMs) return false;
-  out = r;
-  return true;
+bool getRecentSensorPair(SwitchBotReading& outPrimary, SwitchBotReading& outSecondary, bool& gotPrimary,
+                         bool& gotSecondary, uint32_t maxAgeMs) {
+  SwitchBotReading r0{};
+  SwitchBotReading r1{};
+  getSensorPair(r0, r1);
+  const uint32_t now = millis();
+  gotPrimary = r0.valid && r0.updatedAtMs > 0 && (now - r0.updatedAtMs <= maxAgeMs);
+  gotSecondary = r1.valid && r1.updatedAtMs > 0 && (now - r1.updatedAtMs <= maxAgeMs);
+  outPrimary = gotPrimary ? r0 : SwitchBotReading{};
+  outSecondary = gotSecondary ? r1 : SwitchBotReading{};
+  return gotPrimary || gotSecondary;
 }
 
-bool scanOnce(const char* preferredMac, SwitchBotReading& out, uint32_t timeoutMs, bool waitForBattery) {
+bool scanOncePair(const char* preferredMac, const char* preferredMac2, SwitchBotReading& outPrimary,
+                  SwitchBotReading& outSecondary, bool& gotPrimary, bool& gotSecondary, uint32_t timeoutMs,
+                  bool waitForBattery) {
 #if FREEINK_CAP_BLE_HID_HOST
-  // Clear prior readings' timestamps so we ONLY accept a genuinely new BLE packet from this scan window.
+  outPrimary = SwitchBotReading{};
+  outSecondary = SwitchBotReading{};
+  gotPrimary = false;
+  gotSecondary = false;
+
+  // Clear prior readings' timestamps so we ONLY accept genuinely new BLE packets from this scan window.
   taskENTER_CRITICAL(&g_mux);
   for (int i = 0; i < g_sensorCount; ++i) {
     g_sensors[i].reading.updatedAtMs = 0;
@@ -491,50 +548,81 @@ bool scanOnce(const char* preferredMac, SwitchBotReading& out, uint32_t timeoutM
   taskEXIT_CRITICAL(&g_mux);
 
   const uint32_t startMs = std::max<uint32_t>(1, millis());
-  if (!startLiveScan(preferredMac)) {
+  if (!startLiveScan(preferredMac, preferredMac2)) {
     return false;
   }
 
-  uint32_t firstValidMs = 0;
-  bool gotFresh = false;
+  const bool expectSecond = (preferredMac2 != nullptr && preferredMac2[0] != '\0');
+  uint32_t firstAnyValidMs = 0;
+  uint32_t bothValidMs = 0;
+
   while (millis() - startMs < timeoutMs) {
-    SwitchBotReading candidate{};
-    if (getSelectedReading(candidate) && candidate.updatedAtMs >= startMs) {
-      out = candidate;
-      gotFresh = true;
-      if (!waitForBattery || candidate.hasBattery) {
-        break;  // Got everything needed; shut down BLE immediately to save energy.
+    SwitchBotReading c0{};
+    SwitchBotReading c1{};
+    getSensorPair(c0, c1);
+
+    if (c0.valid && c0.updatedAtMs >= startMs) {
+      outPrimary = c0;
+      gotPrimary = true;
+    }
+    if (c1.valid && c1.updatedAtMs >= startMs) {
+      outSecondary = c1;
+      gotSecondary = true;
+    }
+
+    const uint32_t now = millis();
+    if ((gotPrimary || gotSecondary) && firstAnyValidMs == 0) {
+      firstAnyValidMs = now;
+    }
+
+    if (gotPrimary && gotSecondary) {
+      const bool batReady = !waitForBattery || (outPrimary.hasBattery && outSecondary.hasBattery);
+      if (batReady) {
+        break;  // Got both sensors (and batteries if requested); shut down BLE immediately.
       }
-      if (firstValidMs == 0) {
-        firstValidMs = millis();
-      } else if (millis() - firstValidMs >= 1200) {
-        break;  // Grace period for 0xFD3D battery packet elapsed; temp/humidity is fresh.
+      if (bothValidMs == 0) {
+        bothValidMs = now;
+      } else if (now - bothValidMs >= 1200) {
+        break;  // Grace period for 0xFD3D battery packets elapsed.
+      }
+    } else if (gotPrimary && !expectSecond) {
+      // No second MAC is known yet: wait a brief 2.0s discovery window after primary arrives
+      // so a second SwitchBot can still be found without burning the full timeout every wake.
+      const bool primaryBatReady = !waitForBattery || outPrimary.hasBattery;
+      if (primaryBatReady && firstAnyValidMs > 0 && (now - firstAnyValidMs >= 2000)) {
+        break;
       }
     }
+
     delay(40);
   }
 
   stopScan(/*deinitBle=*/true);
-  if (gotFresh) {
-    LOG_INF("SBT", "One-shot scan OK in %lu ms: %s %.1fC %u%% bat=%s%u%% rssi=%d",
-            static_cast<unsigned long>(millis() - startMs), out.mac, out.tempC, out.humidity,
-            out.hasBattery ? "" : "?", out.battery, out.rssi);
+  if (gotPrimary || gotSecondary) {
+    LOG_INF("SBT", "Pair scan OK in %lu ms: in=%s(%.1fC %u%% rssi=%d) out=%s(%.1fC %u%% rssi=%d)",
+            static_cast<unsigned long>(millis() - startMs), gotPrimary ? outPrimary.mac : "none",
+            gotPrimary ? outPrimary.tempC : 0.0f, gotPrimary ? outPrimary.humidity : 0,
+            gotPrimary ? outPrimary.rssi : 0, gotSecondary ? outSecondary.mac : "none",
+            gotSecondary ? outSecondary.tempC : 0.0f, gotSecondary ? outSecondary.humidity : 0,
+            gotSecondary ? outSecondary.rssi : 0);
   } else {
-    LOG_INF("SBT", "One-shot scan timed out after %lu ms", static_cast<unsigned long>(millis() - startMs));
+    LOG_INF("SBT", "Pair scan timed out after %lu ms", static_cast<unsigned long>(millis() - startMs));
   }
-  return gotFresh;
+  return gotPrimary || gotSecondary;
 #else
   (void)preferredMac;
-  (void)out;
+  (void)preferredMac2;
+  outPrimary = SwitchBotReading{};
+  outSecondary = SwitchBotReading{};
+  gotPrimary = false;
+  gotSecondary = false;
   (void)timeoutMs;
   (void)waitForBattery;
   return false;
 #endif
 }
 
-bool isRtcScreensaverActive() {
-  return g_rtcBlob.magic == kRtcMagic && g_rtcBlob.state.active;
-}
+bool isRtcScreensaverActive() { return g_rtcBlob.magic == kRtcMagic && g_rtcBlob.state.active; }
 
 const RtcScreensaverState& getRtcState() {
   ensureRtcValid();
@@ -542,8 +630,9 @@ const RtcScreensaverState& getRtcState() {
 }
 
 void saveRtcScreensaverState(bool active, bool oneShot, bool useCelsius, uint8_t refreshMinutes, uint8_t clockFormat,
-                             const char* targetMac, const char* tzRule, const SwitchBotReading& reading,
-                             uint16_t wakeCount, int16_t deviceBatteryPct, bool wasCached) {
+                             const char* targetMac, const char* targetMac2, const char* tzRule,
+                             const SwitchBotReading& reading, const SwitchBotReading& reading2, uint16_t wakeCount,
+                             int16_t deviceBatteryPct, bool wasCached, bool wasCached2) {
   g_rtcBlob.magic = kRtcMagic;
   auto& s = g_rtcBlob.state;
   s.active = active;
@@ -552,6 +641,7 @@ void saveRtcScreensaverState(bool active, bool oneShot, bool useCelsius, uint8_t
   s.refreshMinutes = refreshMinutes == 0 ? 2 : refreshMinutes;
   s.clockFormat = clockFormat;
   s.lastWasCached = wasCached;
+  s.lastWasCached2 = wasCached2;
   s.lastDeviceBatteryPct = deviceBatteryPct;
   s.wakeCount = wakeCount;
   if (targetMac) {
@@ -560,6 +650,12 @@ void saveRtcScreensaverState(bool active, bool oneShot, bool useCelsius, uint8_t
   } else {
     s.targetMac[0] = '\0';
   }
+  if (targetMac2) {
+    std::strncpy(s.targetMac2, targetMac2, sizeof(s.targetMac2) - 1);
+    s.targetMac2[sizeof(s.targetMac2) - 1] = '\0';
+  } else {
+    s.targetMac2[0] = '\0';
+  }
   if (tzRule) {
     std::strncpy(s.tzRule, tzRule, sizeof(s.tzRule) - 1);
     s.tzRule[sizeof(s.tzRule) - 1] = '\0';
@@ -567,6 +663,7 @@ void saveRtcScreensaverState(bool active, bool oneShot, bool useCelsius, uint8_t
     s.tzRule[0] = '\0';
   }
   s.lastReading = reading;
+  s.lastReading2 = reading2;
 }
 
 void clearRtcScreensaverActive() {
@@ -577,37 +674,19 @@ void clearRtcScreensaverActive() {
   }
 }
 
-namespace {
-void initEmptyChart(SwitchBotTempHistory12h& c, const char* mac) {
-  std::memset(&c, 0, sizeof(c));
-  if (mac && mac[0] != '\0') {
-    std::strncpy(c.mac, mac, sizeof(c.mac) - 1);
-    c.mac[sizeof(c.mac) - 1] = '\0';
-  }
-  for (int i = 0; i < kChartBucketCount; ++i) {
-    c.tempTenthsC[i] = kChartEmptySample;
-  }
+void resetTempHistory12h(int slot, const char* mac) {
+  ensureChartValid();
+  if (slot < 0 || slot >= kThermometerSlots) return;
+  initEmptyChart(g_rtcChartBlob.charts[slot], mac);
 }
 
-void ensureChartValid() {
-  if (g_rtcChartBlob.magic != kRtcChartMagic) {
-    g_rtcChartBlob.magic = kRtcChartMagic;
-    initEmptyChart(g_rtcChartBlob.chart, nullptr);
-  }
-}
-}  // namespace
-
-void resetTempHistory12h(const char* mac) {
-  g_rtcChartBlob.magic = kRtcChartMagic;
-  initEmptyChart(g_rtcChartBlob.chart, mac);
-}
-
-void recordTempHistorySample(const char* mac, int64_t epoch, float tempC) {
+void recordTempHistorySample(int slot, const char* mac, int64_t epoch, float tempC) {
+  if (slot < 0 || slot >= kThermometerSlots) return;
   if (!mac || mac[0] == '\0' || epoch < 1704067200) return;
   if (tempC < -50.0f || tempC > 100.0f) return;
 
   ensureChartValid();
-  auto& c = g_rtcChartBlob.chart;
+  auto& c = g_rtcChartBlob.charts[slot];
   if (c.mac[0] == '\0' || std::strcmp(c.mac, mac) != 0) {
     initEmptyChart(c, mac);
   }
@@ -646,9 +725,10 @@ void recordTempHistorySample(const char* mac, int64_t epoch, float tempC) {
   }
 }
 
-const SwitchBotTempHistory12h& getTempHistory12h() {
+const SwitchBotTempHistory12h& getTempHistory12h(int slot) {
   ensureChartValid();
-  return g_rtcChartBlob.chart;
+  if (slot < 0 || slot >= kThermometerSlots) slot = 0;
+  return g_rtcChartBlob.charts[slot];
 }
 
 void requestOneShotThermometerSleep(bool enable) { g_oneShotRequested = enable; }

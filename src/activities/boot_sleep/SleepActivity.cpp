@@ -1204,53 +1204,91 @@ void SleepActivity::renderBlankSleepScreen() const {
 }
 
 void SleepActivity::renderThermometerSleepScreen() const {
-  SwitchBotReading reading{};
-  bool gotFresh = switchbot::getRecentReading(reading, 20000);
-  bool isCached = false;
+  SwitchBotReading primary{};
+  SwitchBotReading secondary{};
+  bool gotPrimary = false;
+  bool gotSecondary = false;
+  switchbot::getRecentSensorPair(primary, secondary, gotPrimary, gotSecondary, 20000);
 
-  if (!gotFresh) {
+  const auto& rtc = switchbot::getRtcState();
+  const char* prefMac0 = SETTINGS.thermometerMac[0] ? SETTINGS.thermometerMac
+                                                    : (rtc.targetMac[0] ? rtc.targetMac : nullptr);
+  const char* prefMac1 = SETTINGS.thermometerMac2[0] ? SETTINGS.thermometerMac2
+                                                     : (rtc.targetMac2[0] ? rtc.targetMac2 : nullptr);
+
+  const bool expectSecond = (prefMac1 != nullptr && prefMac1[0] != '\0');
+  if (!gotPrimary || (expectSecond && !gotSecondary)) {
     GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
-    const char* prefMac = SETTINGS.thermometerMac[0] ? SETTINGS.thermometerMac : nullptr;
-    gotFresh = switchbot::scanOnce(prefMac, reading, 5500);
-  }
-
-  if (!gotFresh) {
-    const auto& rtc = switchbot::getRtcState();
-    if (rtc.lastReading.valid) {
-      reading = rtc.lastReading;
-      isCached = true;
+    SwitchBotReading scan0{};
+    SwitchBotReading scan1{};
+    bool sc0 = false;
+    bool sc1 = false;
+    switchbot::scanOncePair(prefMac0, prefMac1, scan0, scan1, sc0, sc1, 5500, true);
+    if (sc0) {
+      primary = scan0;
+      gotPrimary = true;
+    }
+    if (sc1) {
+      secondary = scan1;
+      gotSecondary = true;
     }
   }
 
-  if (reading.valid && reading.mac[0] != '\0') {
-    const int64_t nowEp =
-        reading.updatedEpoch >= 1704067200 ? reading.updatedEpoch : static_cast<int64_t>(time(nullptr));
-    const auto& curHist = switchbot::getTempHistory12h();
-    if (std::strcmp(curHist.mac, reading.mac) != 0 || curHist.validCount() < 2) {
-      switchbot_history::loadRecentHistory12h(reading.mac, nowEp);
-    }
-    switchbot::recordTempHistorySample(reading.mac, nowEp, reading.tempC);
+  bool isCached0 = false;
+  bool isCached1 = false;
+  if (!gotPrimary && rtc.lastReading.valid) {
+    primary = rtc.lastReading;
+    isCached0 = true;
+  }
+  if (!gotSecondary && rtc.lastReading2.valid) {
+    secondary = rtc.lastReading2;
+    isCached1 = true;
+  }
+
+  const int64_t fallbackEp = static_cast<int64_t>(time(nullptr));
+  const auto& hist0 = switchbot::getTempHistory12h(0);
+  const auto& hist1 = switchbot::getTempHistory12h(1);
+  const bool needLoad0 =
+      primary.valid && primary.mac[0] != '\0' && (std::strcmp(hist0.mac, primary.mac) != 0 || hist0.validCount() < 2);
+  const bool needLoad1 = secondary.valid && secondary.mac[0] != '\0' &&
+                         (std::strcmp(hist1.mac, secondary.mac) != 0 || hist1.validCount() < 2);
+  if (needLoad0 || needLoad1) {
+    switchbot_history::loadRecentHistory12hPair(needLoad0 ? primary.mac : nullptr, needLoad1 ? secondary.mac : nullptr,
+                                                fallbackEp);
+  }
+  if (primary.valid && primary.mac[0] != '\0') {
+    const int64_t ep = primary.updatedEpoch >= 1704067200 ? primary.updatedEpoch : fallbackEp;
+    switchbot::recordTempHistorySample(0, primary.mac, ep, primary.tempC);
+  }
+  if (secondary.valid && secondary.mac[0] != '\0') {
+    const int64_t ep = secondary.updatedEpoch >= 1704067200 ? secondary.updatedEpoch : fallbackEp;
+    switchbot::recordTempHistorySample(1, secondary.mac, ep, secondary.tempC);
   }
 
   const uint8_t refreshMin = SETTINGS.thermometerRefreshMinutes == 0 ? 2 : SETTINGS.thermometerRefreshMinutes;
   const int devBatPct = static_cast<int>(powerManager.getBatteryPercentage());
   const char* tzEnv = getenv("TZ");
+  const char* savedMac0 = primary.valid ? primary.mac : (prefMac0 ? prefMac0 : "");
+  const char* savedMac1 = secondary.valid ? secondary.mac : (prefMac1 ? prefMac1 : "");
+
   switchbot::saveRtcScreensaverState(/*active=*/true, switchbot::isOneShotThermometerSleepRequested(),
-                                     SETTINGS.thermometerUseCelsius != 0, refreshMin, SETTINGS.clockFormat,
-                                     reading.valid ? reading.mac : SETTINGS.thermometerMac, tzEnv ? tzEnv : "", reading,
-                                     /*wakeCount=*/0, static_cast<int16_t>(devBatPct), isCached);
+                                     SETTINGS.thermometerUseCelsius != 0, refreshMin, SETTINGS.clockFormat, savedMac0,
+                                     savedMac1, tzEnv ? tzEnv : "", primary, secondary, /*wakeCount=*/0,
+                                     static_cast<int16_t>(devBatPct), isCached0, isCached1);
   switchbot::requestOneShotThermometerSleep(false);
 
   ThermometerViewConfig cfg{};
   cfg.useCelsius = SETTINGS.thermometerUseCelsius != 0;
   cfg.isScreensaver = true;
-  cfg.isCachedReading = isCached;
+  cfg.isCachedPrimary = isCached0;
+  cfg.isCachedSecondary = isCached1;
   cfg.refreshMinutes = refreshMin;
   cfg.clockFormat = SETTINGS.clockFormat;
   cfg.deviceBatteryPct = devBatPct;
   cfg.nowMs = millis();
-  cfg.history12h = &switchbot::getTempHistory12h();
+  cfg.historyPrimary = &switchbot::getTempHistory12h(0);
+  cfg.historySecondary = &switchbot::getTempHistory12h(1);
 
-  thermometer_ui::renderDashboard(renderer, reading, cfg);
+  thermometer_ui::renderDashboard(renderer, primary, secondary, cfg);
   renderer.displayBuffer(kSleepClean);
 }

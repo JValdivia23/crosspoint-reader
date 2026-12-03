@@ -443,6 +443,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t thermometerUseCelsius = 0;
   uint8_t thermometerRefreshMinutes = 2;
   char thermometerMac[18] = "";
+  char thermometerMac2[18] = "";
   // Language setting (Language enum index, default 0 = EN)
   uint8_t language = 0;
   // Keyboard layouts the user can reach, using keyboard_layouts::ALL table bits.

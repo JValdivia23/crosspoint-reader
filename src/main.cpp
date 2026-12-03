@@ -673,39 +673,60 @@ static void handleThermometerTimerWake() {
   // all intermediate 2-minute updates use non-flashing FAST_REFRESH by seeding the exact
   // previous on-glass frame from RTC state.
   const bool isHourlyClean = (nextWake % wakesPerClean == 0);
-  const bool needBattery = !rtc.lastReading.hasBattery || isHourlyClean;
+  const bool needBattery = !rtc.lastReading.hasBattery ||
+                           (rtc.lastReading2.valid && !rtc.lastReading2.hasBattery) || isHourlyClean;
 
-  if (rtc.lastReading.valid && rtc.lastReading.hasBattery) {
+  if (rtc.lastReading.valid) {
     switchbot::seedCachedReading(rtc.lastReading);
   }
-
-  SwitchBotReading fresh{};
-  const char* prefMac = rtc.targetMac[0] ? rtc.targetMac : nullptr;
-  const bool gotFresh = switchbot::scanOnce(prefMac, fresh, 5500, needBattery);
-  if (gotFresh && !fresh.hasBattery && rtc.lastReading.hasBattery &&
-      std::strcmp(fresh.mac, rtc.lastReading.mac) == 0) {
-    fresh.battery = rtc.lastReading.battery;
-    fresh.hasBattery = true;
+  if (rtc.lastReading2.valid) {
+    switchbot::seedCachedReading(rtc.lastReading2);
   }
 
-  const int64_t sampleEp =
-      (gotFresh && fresh.updatedEpoch >= 1704067200) ? fresh.updatedEpoch : static_cast<int64_t>(time(nullptr));
+  SwitchBotReading fresh0{};
+  SwitchBotReading fresh1{};
+  bool gotFresh0 = false;
+  bool gotFresh1 = false;
+  const char* prefMac0 = rtc.targetMac[0] ? rtc.targetMac : nullptr;
+  const char* prefMac1 = rtc.targetMac2[0] ? rtc.targetMac2 : nullptr;
+  switchbot::scanOncePair(prefMac0, prefMac1, fresh0, fresh1, gotFresh0, gotFresh1, 5500, needBattery);
+
+  if (gotFresh0 && !fresh0.hasBattery && rtc.lastReading.hasBattery &&
+      std::strcmp(fresh0.mac, rtc.lastReading.mac) == 0) {
+    fresh0.battery = rtc.lastReading.battery;
+    fresh0.hasBattery = true;
+  }
+  if (gotFresh1 && !fresh1.hasBattery && rtc.lastReading2.hasBattery &&
+      std::strcmp(fresh1.mac, rtc.lastReading2.mac) == 0) {
+    fresh1.battery = rtc.lastReading2.battery;
+    fresh1.hasBattery = true;
+  }
+
+  const int64_t fallbackEp = static_cast<int64_t>(time(nullptr));
+  const int64_t ep0 = (gotFresh0 && fresh0.updatedEpoch >= 1704067200) ? fresh0.updatedEpoch : fallbackEp;
+  const int64_t ep1 = (gotFresh1 && fresh1.updatedEpoch >= 1704067200) ? fresh1.updatedEpoch : fallbackEp;
 
   // If the user pressed Power while we were scanning, abort sleep and boot reader normally.
   if (gpio.isPowerButtonPhysicallyPressed()) {
-    if (gotFresh && fresh.mac[0] != '\0') {
-      switchbot::recordTempHistorySample(fresh.mac, sampleEp, fresh.tempC);
+    if (gotFresh0 && fresh0.mac[0] != '\0') {
+      switchbot::recordTempHistorySample(0, fresh0.mac, ep0, fresh0.tempC);
+    }
+    if (gotFresh1 && fresh1.mac[0] != '\0') {
+      switchbot::recordTempHistorySample(1, fresh1.mac, ep1, fresh1.tempC);
     }
     switchbot::clearRtcScreensaverActive();
     return;
   }
 
-  const bool hadPrevious = rtc.lastReading.valid;
-  const SwitchBotReading shown = gotFresh ? fresh : rtc.lastReading;
-  const bool isCached = !gotFresh && hadPrevious;
-  const bool shouldRepaint = gotFresh;
+  const bool hadPrevious = rtc.lastReading.valid || rtc.lastReading2.valid;
+  const SwitchBotReading shown0 = gotFresh0 ? fresh0 : rtc.lastReading;
+  const SwitchBotReading shown1 = gotFresh1 ? fresh1 : rtc.lastReading2;
+  const bool isCached0 = !gotFresh0 && rtc.lastReading.valid;
+  const bool isCached1 = !gotFresh1 && rtc.lastReading2.valid;
+  const bool shouldRepaint = gotFresh0 || gotFresh1 || isHourlyClean;
   int16_t savedBatPct = rtc.lastDeviceBatteryPct;
-  bool savedWasCached = rtc.lastWasCached;
+  bool savedWasCached0 = rtc.lastWasCached;
+  bool savedWasCached1 = rtc.lastWasCached2;
 
   if (shouldRepaint) {
 #if !FREEINK_MCU_C3
@@ -727,48 +748,57 @@ static void handleThermometerTimerWake() {
 
     if (doFastPartial) {
       // Re-render the exact frame currently sitting on the glass (using pre-update RTC state
-      // and 12h chart) and push it into controller OLD-frame RAM so FAST_REFRESH only flips
+      // and 12h charts) and push it into controller OLD-frame RAM so FAST_REFRESH only flips
       // pixels that actually changed — zero black/inverted flash.
       ThermometerViewConfig prevCfg{};
       prevCfg.useCelsius = rtc.useCelsius;
       prevCfg.isScreensaver = true;
-      prevCfg.isCachedReading = rtc.lastWasCached;
+      prevCfg.isCachedPrimary = rtc.lastWasCached;
+      prevCfg.isCachedSecondary = rtc.lastWasCached2;
       prevCfg.refreshMinutes = refreshMin;
       prevCfg.clockFormat = rtc.clockFormat;
       prevCfg.deviceBatteryPct = rtc.lastDeviceBatteryPct;
       prevCfg.nowMs = millis();
-      prevCfg.history12h = &switchbot::getTempHistory12h();
+      prevCfg.historyPrimary = &switchbot::getTempHistory12h(0);
+      prevCfg.historySecondary = &switchbot::getTempHistory12h(1);
 
-      thermometer_ui::renderDashboard(renderer, rtc.lastReading, prevCfg);
+      thermometer_ui::renderDashboard(renderer, rtc.lastReading, rtc.lastReading2, prevCfg);
       display.seedPreviousFrameFromBuffer();
     }
 
-    if (gotFresh && fresh.mac[0] != '\0') {
-      switchbot::recordTempHistorySample(fresh.mac, sampleEp, fresh.tempC);
+    if (gotFresh0 && fresh0.mac[0] != '\0') {
+      switchbot::recordTempHistorySample(0, fresh0.mac, ep0, fresh0.tempC);
+    }
+    if (gotFresh1 && fresh1.mac[0] != '\0') {
+      switchbot::recordTempHistorySample(1, fresh1.mac, ep1, fresh1.tempC);
     }
 
     const int curBatPct = static_cast<int>(powerManager.getBatteryPercentage());
     ThermometerViewConfig cfg{};
     cfg.useCelsius = rtc.useCelsius;
     cfg.isScreensaver = true;
-    cfg.isCachedReading = isCached;
+    cfg.isCachedPrimary = isCached0;
+    cfg.isCachedSecondary = isCached1;
     cfg.refreshMinutes = refreshMin;
     cfg.clockFormat = rtc.clockFormat;
     cfg.deviceBatteryPct = curBatPct;
     cfg.nowMs = millis();
-    cfg.history12h = &switchbot::getTempHistory12h();
+    cfg.historyPrimary = &switchbot::getTempHistory12h(0);
+    cfg.historySecondary = &switchbot::getTempHistory12h(1);
 
-    thermometer_ui::renderDashboard(renderer, shown, cfg);
+    thermometer_ui::renderDashboard(renderer, shown0, shown1, cfg);
     renderer.displayBuffer(doFastPartial ? HalDisplay::FAST_REFRESH : HalDisplay::HALF_REFRESH);
     display.deepSleep();
 
     savedBatPct = static_cast<int16_t>(curBatPct);
-    savedWasCached = isCached;
+    savedWasCached0 = isCached0;
+    savedWasCached1 = isCached1;
   }
 
   switchbot::saveRtcScreensaverState(/*active=*/true, rtc.oneShot, rtc.useCelsius, refreshMin, rtc.clockFormat,
-                                     shown.valid ? shown.mac : rtc.targetMac, rtc.tzRule, shown, nextWake, savedBatPct,
-                                     savedWasCached);
+                                     shown0.valid ? shown0.mac : rtc.targetMac,
+                                     shown1.valid ? shown1.mac : rtc.targetMac2, rtc.tzRule, shown0, shown1, nextWake,
+                                     savedBatPct, savedWasCached0, savedWasCached1);
 
   const uint64_t intervalSec = static_cast<uint64_t>(refreshMin) * 60ULL;
   esp_sleep_enable_timer_wakeup(intervalSec * 1000000ULL);

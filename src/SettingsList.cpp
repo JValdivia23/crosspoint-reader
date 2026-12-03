@@ -74,6 +74,8 @@ void forEachBaseSetting(SettingVisitor visit, void* context) {
                           {1, 30, 1}, "thermometerRefreshMinutes", StrId::STR_CAT_DISPLAY));
   emit(SettingInfo::String(StrId::STR_THERMOMETER_SENSOR_MAC, &SETTINGS.thermometerMac[0],
                            sizeof(SETTINGS.thermometerMac), "thermometerMac"));
+  emit(SettingInfo::String(StrId::STR_THERMOMETER_SENSOR_MAC, &SETTINGS.thermometerMac2[0],
+                           sizeof(SETTINGS.thermometerMac2), "thermometerMac2"));
 
   // --- Reader ---
   // Built-in font-family entry. Replaced per-call with a registry-aware
