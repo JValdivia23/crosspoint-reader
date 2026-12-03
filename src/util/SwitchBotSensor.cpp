@@ -130,22 +130,44 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
     uint8_t humidity = 0;
     uint8_t battery = 0;
 
-    // 1. Check Service Data 0xFD3D (authoritative SwitchBot device model + battery).
-    //   0x77 ('w') = Outdoor Meter (W3400010)
-    //   0x54 ('T') = Meter
-    //   0x69 ('i') = Meter Plus
-    const NimBLEUUID sbUuid(static_cast<uint16_t>(0xFD3D));
-    const std::string svc = dev->getServiceData(sbUuid);
+    // 1. Check Service Data 0xFD3D (modern) or legacy 0x0D00 / 0x000D (older SwitchBot Meter firmware < v2.7).
+    // Authoritative SwitchBot thermometer model bytes (low 7 bits):
+    //   0x77 ('w') / 0x57 ('W') = Outdoor Meter (W3400010)
+    //   0x54 ('T') / 0x74 ('t') = Meter (W0201600 / WoSensorTH)
+    //   0x69 ('i') / 0x49 ('I') = Meter Plus (W2201500)
+    //   0x34 ('4') / 0x35 ('5') = Meter Pro / Meter Pro CO2 (W4900000 / W4900010)
+    std::string svc = dev->getServiceData(NimBLEUUID(static_cast<uint16_t>(0xFD3D)));
+    if (svc.empty()) {
+      svc = dev->getServiceData(NimBLEUUID(static_cast<uint16_t>(0x0D00)));
+    }
+    if (svc.empty()) {
+      svc = dev->getServiceData(NimBLEUUID(static_cast<uint16_t>(0x000D)));
+    }
     if (!svc.empty()) {
       const uint8_t model = static_cast<uint8_t>(svc[0]) & 0x7F;
-      if (model == 0x77 && svc.size() >= 3) {
+      const bool isOutdoorOrPro = (model == 0x77 || model == 0x57 || model == 0x34 || model == 0x35);
+      const bool isClassicMeter = (model == 0x54 || model == 0x74 || model == 0x69 || model == 0x49);
+      if (isOutdoorOrPro && svc.size() >= 3) {
         confirmedMeter = true;
         const uint8_t bat = static_cast<uint8_t>(svc[2]) & 0x7F;
         if (bat <= 100) {
           battery = bat;
           gotBattery = true;
         }
-      } else if ((model == 0x54 || model == 0x69) && svc.size() >= 6) {
+        if (svc.size() >= 6) {
+          const uint8_t b3 = static_cast<uint8_t>(svc[3]);
+          const uint8_t b4 = static_cast<uint8_t>(svc[4]);
+          const uint8_t b5 = static_cast<uint8_t>(svc[5]);
+          const float mag = static_cast<float>(b4 & 0x7F) + static_cast<float>(b3 & 0x0F) * 0.1f;
+          const float t = (b4 & 0x80) ? mag : -mag;
+          const uint8_t h = b5 & 0x7F;
+          if (h <= 100 && t >= -40.0f && t <= 85.0f) {
+            tempC = t;
+            humidity = h;
+            gotTempHum = true;
+          }
+        }
+      } else if (isClassicMeter && svc.size() >= 6) {
         confirmedMeter = true;
         const uint8_t bat = static_cast<uint8_t>(svc[2]) & 0x7F;
         const uint8_t b3 = static_cast<uint8_t>(svc[3]);
@@ -173,13 +195,17 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
     char macBuf[18];
     normalizeMac(dev->getAddress().toString().c_str(), macBuf, sizeof(macBuf));
 
-    // 2. Check Manufacturer Specific Data 0x0969 (Woan / SwitchBot Outdoor Meter W3400010).
-    // W3400010 payload is strictly 14 bytes in NimBLE: 2B company ID (0x69, 0x09) + 6B MAC + 6B sensor data.
+    // 2. Check Manufacturer Specific Data 0x0969 (modern) or 0x0059 (legacy SwitchBot firmware).
+    // Supports 13B (11B payload), 14B (W3400010 / Meter Pro), and 16B (Meter Pro CO2) packets
+    // with big-endian MAC verification in mfg[2..7].
     const uint8_t mfgCount = dev->getManufacturerDataCount();
     for (uint8_t i = 0; i < mfgCount; ++i) {
       const std::string mfg = dev->getManufacturerData(i);
-      if (mfg.size() == 14 && static_cast<uint8_t>(mfg[0]) == 0x69 && static_cast<uint8_t>(mfg[1]) == 0x09 &&
-          mfgMacMatches(mfg, macBuf)) {
+      const bool isSwitchBotCid =
+          mfg.size() >= 13 && mfg.size() <= 16 &&
+          ((static_cast<uint8_t>(mfg[0]) == 0x69 && static_cast<uint8_t>(mfg[1]) == 0x09) ||
+           (static_cast<uint8_t>(mfg[0]) == 0x59 && static_cast<uint8_t>(mfg[1]) == 0x00));
+      if (isSwitchBotCid && mfgMacMatches(mfg, macBuf)) {
         const uint8_t b10 = static_cast<uint8_t>(mfg[10]);
         const uint8_t b11 = static_cast<uint8_t>(mfg[11]);
         const uint8_t b12 = static_cast<uint8_t>(mfg[12]);
@@ -209,7 +235,12 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
       auto& s = slot.reading;
       s.rssi = rssi;
       s.addrType = addrType;
-      if (confirmedMeter) {
+      // Known/pinned sensor MACs can decode one-way ADV_IND broadcasts immediately even at weak RSSI
+      // when two-way active SCAN_RSP (0xFD3D / 0x0D00) packets fail to arrive.
+      const bool isPinnedKnown =
+          (g_preferredMac[0] != '\0' && std::strcmp(macBuf, g_preferredMac) == 0) ||
+          (g_preferredMac2[0] != '\0' && std::strcmp(macBuf, g_preferredMac2) == 0);
+      if (confirmedMeter || isPinnedKnown) {
         slot.isConfirmedMeter = true;
       }
       if (gotBattery) {
@@ -221,7 +252,7 @@ class SwitchBotScanCallbacks final : public NimBLEScanCallbacks {
         slot.pendingHum = humidity;
         slot.hasPendingTemp = true;
       }
-      // Only expose as a valid thermometer reading once 0xFD3D has confirmed this MAC is a Meter.
+      // Only expose as a valid thermometer reading once confirmed as a Meter (or pinned known MAC).
       if (slot.isConfirmedMeter && slot.hasPendingTemp) {
         s.tempC = slot.pendingTempC;
         s.humidity = slot.pendingHum;
