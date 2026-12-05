@@ -95,8 +95,12 @@ void clearRtcScreensaverActive();
 
 // RTC-backed 12-hour temperature sparkline buffers (2 slots, survives deep sleep with zero SD I/O).
 void resetTempHistory12h(int slot, const char* mac = nullptr);
+void ensureTempHistorySlot(int slot, const char* mac);
+void swapTempHistory12h();
 void recordTempHistorySample(int slot, const char* mac, int64_t epoch, float tempC);
 const SwitchBotTempHistory12h& getTempHistory12h(int slot);
+// Update preferred MAC pins without restarting the active BLE scan.
+void setPreferredMacs(const char* preferredMac, const char* preferredMac2);
 
 // One-shot flag set when user triggers "Sleep" from inside ThermometerActivity.
 void requestOneShotThermometerSleep(bool enable);

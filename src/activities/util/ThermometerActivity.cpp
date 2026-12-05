@@ -149,8 +149,12 @@ void ThermometerActivity::loop() {
       std::strncpy(SETTINGS.thermometerMac2, newMac1, sizeof(SETTINGS.thermometerMac2) - 1);
       SETTINGS.thermometerMac2[sizeof(SETTINGS.thermometerMac2) - 1] = '\0';
       SETTINGS.saveToFile();
-      loadedChartMac0[0] = '\0';
-      loadedChartMac1[0] = '\0';
+      // Swap RTC 12h chart buffers in place so we never lose in-RAM battery history.
+      switchbot::swapTempHistory12h();
+      std::strncpy(loadedChartMac0, newMac0, sizeof(loadedChartMac0) - 1);
+      loadedChartMac0[sizeof(loadedChartMac0) - 1] = '\0';
+      std::strncpy(loadedChartMac1, newMac1, sizeof(loadedChartMac1) - 1);
+      loadedChartMac1[sizeof(loadedChartMac1) - 1] = '\0';
       switchbot::getSensorPair(displayedPrimary, displayedSecondary, &displayedSensorCount);
       forceFullCleanRefresh = true;
       requestUpdate();
@@ -191,18 +195,37 @@ void ThermometerActivity::loop() {
   int count = 0;
   switchbot::getSensorPair(curPrimary, curSecondary, &count);
 
+  // Auto-lock discovered MACs in settings once so a newly-powered sensor never hijacks Slot 0.
+  bool settingsDirty = false;
+  if (SETTINGS.thermometerMac[0] == '\0' && curPrimary.valid && curPrimary.mac[0] != '\0') {
+    std::strncpy(SETTINGS.thermometerMac, curPrimary.mac, sizeof(SETTINGS.thermometerMac) - 1);
+    SETTINGS.thermometerMac[sizeof(SETTINGS.thermometerMac) - 1] = '\0';
+    settingsDirty = true;
+  }
+  if (SETTINGS.thermometerMac2[0] == '\0' && curSecondary.valid && curSecondary.mac[0] != '\0' &&
+      std::strcmp(SETTINGS.thermometerMac, curSecondary.mac) != 0) {
+    std::strncpy(SETTINGS.thermometerMac2, curSecondary.mac, sizeof(SETTINGS.thermometerMac2) - 1);
+    SETTINGS.thermometerMac2[sizeof(SETTINGS.thermometerMac2) - 1] = '\0';
+    settingsDirty = true;
+  }
+  if (settingsDirty) {
+    switchbot::setPreferredMacs(SETTINGS.thermometerMac[0] ? SETTINGS.thermometerMac : nullptr,
+                                SETTINGS.thermometerMac2[0] ? SETTINGS.thermometerMac2 : nullptr);
+    SETTINGS.saveToFile();
+  }
+
   const int64_t fallbackEp = static_cast<int64_t>(time(nullptr));
   bool needReload0 = curPrimary.valid && curPrimary.mac[0] != '\0' && std::strcmp(loadedChartMac0, curPrimary.mac) != 0;
   bool needReload1 =
       curSecondary.valid && curSecondary.mac[0] != '\0' && std::strcmp(loadedChartMac1, curSecondary.mac) != 0;
   if (needReload0 || needReload1) {
     if (needReload0) {
-      switchbot::resetTempHistory12h(0, curPrimary.mac);
+      switchbot::ensureTempHistorySlot(0, curPrimary.mac);
       std::strncpy(loadedChartMac0, curPrimary.mac, sizeof(loadedChartMac0) - 1);
       loadedChartMac0[sizeof(loadedChartMac0) - 1] = '\0';
     }
     if (needReload1) {
-      switchbot::resetTempHistory12h(1, curSecondary.mac);
+      switchbot::ensureTempHistorySlot(1, curSecondary.mac);
       std::strncpy(loadedChartMac1, curSecondary.mac, sizeof(loadedChartMac1) - 1);
       loadedChartMac1[sizeof(loadedChartMac1) - 1] = '\0';
     }

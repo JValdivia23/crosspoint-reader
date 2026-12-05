@@ -364,6 +364,18 @@ void ensureChartValid() {
 
 }  // namespace
 
+void setPreferredMacs(const char* preferredMac, const char* preferredMac2) {
+#if FREEINK_CAP_BLE_HID_HOST
+  taskENTER_CRITICAL(&g_mux);
+  normalizeMac(preferredMac, g_preferredMac, sizeof(g_preferredMac));
+  normalizeMac(preferredMac2, g_preferredMac2, sizeof(g_preferredMac2));
+  taskEXIT_CRITICAL(&g_mux);
+#else
+  (void)preferredMac;
+  (void)preferredMac2;
+#endif
+}
+
 bool startLiveScan(const char* preferredMac, const char* preferredMac2) {
 #if FREEINK_CAP_BLE_HID_HOST
   taskENTER_CRITICAL(&g_mux);
@@ -708,6 +720,28 @@ void clearRtcScreensaverActive() {
 void resetTempHistory12h(int slot, const char* mac) {
   ensureChartValid();
   if (slot < 0 || slot >= kThermometerSlots) return;
+  initEmptyChart(g_rtcChartBlob.charts[slot], mac);
+}
+
+void swapTempHistory12h() {
+  ensureChartValid();
+  SwitchBotTempHistory12h tmp = g_rtcChartBlob.charts[0];
+  g_rtcChartBlob.charts[0] = g_rtcChartBlob.charts[1];
+  g_rtcChartBlob.charts[1] = tmp;
+}
+
+void ensureTempHistorySlot(int slot, const char* mac) {
+  ensureChartValid();
+  if (slot < 0 || slot >= kThermometerSlots) return;
+  if (!mac || mac[0] == '\0') return;
+  if (std::strcmp(g_rtcChartBlob.charts[slot].mac, mac) == 0) {
+    return;  // Already holds this sensor's RTC history — preserve it!
+  }
+  const int other = 1 - slot;
+  if (std::strcmp(g_rtcChartBlob.charts[other].mac, mac) == 0) {
+    swapTempHistory12h();
+    return;
+  }
   initEmptyChart(g_rtcChartBlob.charts[slot], mac);
 }
 

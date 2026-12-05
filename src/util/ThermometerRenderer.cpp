@@ -210,30 +210,55 @@ void drawHollowDot(const GfxRenderer& r, int cx, int cy, int outerR = 4) {
   r.fillRoundedRect(cx - innerR, cy - innerR, innerD, innerD, innerR, Color::White);
 }
 
+void formatShortMac4(const char* mac, char out[5]) {
+  out[0] = '\0';
+  if (!mac) return;
+  const size_t len = std::strlen(mac);
+  // MAC format "AA:BB:CC:DD:EE:FF" -> take last 4 hex chars "EEFF"
+  if (len >= 5 && mac[len - 3] == ':') {
+    out[0] = mac[len - 5];
+    out[1] = mac[len - 4];
+    out[2] = mac[len - 2];
+    out[3] = mac[len - 1];
+    out[4] = '\0';
+  }
+}
+
 void drawSensorCard(const GfxRenderer& r, int cardX, int cardY, int cardW, int cardH, const char* microTag,
                     bool isDashedSeries, const SwitchBotReading& reading, bool isPrimary,
                     const ThermometerViewConfig& cfg) {
   r.drawRoundedRect(cardX, cardY, cardW, cardH, 2, 16, true);
 
   // Subtle vertical divider separating Big Temp (left) and Weather Telemetry (right)
-  const int dividerX = cardX + 278;
-  drawDottedVLine(r, dividerX, cardY + 16, cardY + cardH - 16, 4);
-
-  // Tiny unobtrusive series/location badge tucked in top-left corner (zero vertical cost)
-  if (microTag && microTag[0] != '\0') {
-    const int tagX = cardX + 12;
-    const int tagY = cardY + 7;
-    if (isDashedSeries) {
-      r.drawLine(tagX, tagY + 8, tagX + 5, tagY + 8, 2, true);
-      r.drawLine(tagX + 9, tagY + 8, tagX + 14, tagY + 8, 2, true);
-    } else {
-      r.drawLine(tagX, tagY + 8, tagX + 14, tagY + 8, 3, true);
-    }
-    r.drawText(SMALL_FONT_ID, tagX + 20, tagY, microTag, true, EpdFontFamily::BOLD);
-  }
+  const int dividerX = cardX + 276;
+  drawDottedVLine(r, dividerX, cardY + 14, cardY + cardH - 14, 4);
 
   const int leftX0 = cardX + 10;
-  const int leftW = dividerX - leftX0 - 8;  // ~260 px
+  const int leftW = dividerX - leftX0 - 8;  // ~258 px
+
+  // Right column coordinates (used both for live metrics and waiting state)
+  const int colX = dividerX + 12;
+  const int colRight = cardX + cardW - 12;
+  const int colW = colRight - colX;  // ~132 px
+  const int rowY0 = cardY + 16;
+  const int rowPitch = 33;
+
+  // Draw IN / OUT tag (with matching solid/dashed cue) on Row 0 of the right column,
+  // directly above RH and next to the alternate-unit temperature — freeing the full
+  // height of the left side for an even larger main temperature!
+  int tagEndX = colX;
+  if (microTag && microTag[0] != '\0') {
+    const int tagY = rowY0 + 3;
+    if (isDashedSeries) {
+      r.drawLine(colX, tagY + 8, colX + 4, tagY + 8, 2, true);
+      r.drawLine(colX + 7, tagY + 8, colX + 11, tagY + 8, 2, true);
+    } else {
+      r.drawLine(colX, tagY + 8, colX + 11, tagY + 8, 3, true);
+    }
+    const int textX = colX + 15;
+    r.drawText(SMALL_FONT_ID, textX, tagY, microTag, true, EpdFontFamily::BOLD);
+    tagEndX = textX + r.getTextWidth(SMALL_FONT_ID, microTag, EpdFontFamily::BOLD);
+  }
 
   if (reading.valid) {
     float primaryVal = cfg.useCelsius ? reading.tempC : reading.tempF();
@@ -244,25 +269,25 @@ void drawSensorCard(const GfxRenderer& r, int cardX, int cardY, int cardW, int c
     char unitBuf[4];
     std::snprintf(unitBuf, sizeof(unitBuf), "o%c", cfg.useCelsius ? 'C' : 'F');
 
-    // Choose largest 7-segment scale that fits comfortably in leftW
-    int digitW = 52;
-    int digitH = 104;
-    int stroke = 12;
+    // Full-height 7-segment main temperature (no corner label above it!)
+    int digitW = 54;
+    int digitH = 122;
+    int stroke = 13;
     int gap = 8;
     int uDigitW = 22;
-    int uDigitH = 38;
+    int uDigitH = 40;
     int uStroke = 5;
     int uGap = 3;
     int sepGap = 6;
 
     const int numLen = static_cast<int>(std::strlen(numBuf));
     if (numLen >= 5) {
-      digitW = 42;
-      digitH = 92;
-      stroke = 10;
+      digitW = 44;
+      digitH = 108;
+      stroke = 11;
       gap = 6;
       uDigitW = 20;
-      uDigitH = 34;
+      uDigitH = 36;
       uStroke = 5;
       uGap = 3;
       sepGap = 5;
@@ -273,24 +298,19 @@ void drawSensorCard(const GfxRenderer& r, int cardX, int cardY, int cardW, int c
     while (numW + sepGap + unitW > leftW - 4 && digitW > 30) {
       digitW -= 2;
       digitH -= 4;
-      stroke = std::max(7, digitW / 5);
+      stroke = std::max(7, digitW / 4);
       gap = std::max(4, gap - 1);
       numW = measureBigString(numBuf, digitW, stroke, gap);
     }
 
     const int totalW = numW + sepGap + unitW;
     const int startX = leftX0 + (leftW - totalW) / 2;
-    // Vertically center digits while staying clear of the tiny corner tag
-    const int bigY = cardY + 28 + (cardH - 36 - digitH) / 2;
+    const int bigY = cardY + (cardH - digitH) / 2;
 
     drawBigStringAt(r, startX, bigY, numBuf, digitW, digitH, stroke, gap);
-    drawBigStringAt(r, startX + numW + sepGap, bigY + 3, unitBuf, uDigitW, uDigitH, uStroke, uGap);
+    drawBigStringAt(r, startX + numW + sepGap, bigY + 4, unitBuf, uDigitW, uDigitH, uStroke, uGap);
 
-    // --- Right Telemetry Column (Alt Temp, RH, Dew Point, Abs Humidity) ---
-    const int colX = dividerX + 12;
-    const int colRight = cardX + cardW - 12;
-    const int colW = colRight - colX;  // ~130 px
-
+    // --- Right Telemetry Column: Row 0 = IN/OUT + Alt Temp, Rows 1-3 = RH, DP, AH ---
     float altVal = cfg.useCelsius ? reading.tempF() : reading.tempC;
     if (std::fabs(altVal) < 0.05f) altVal = 0.0f;
     const float dpC = calcDewPointC(reading.tempC, reading.humidity);
@@ -299,7 +319,7 @@ void drawSensorCard(const GfxRenderer& r, int cardX, int cardY, int cardW, int c
     const float ahVal = calcAbsHumidityGm3(reading.tempC, reading.humidity);
 
     char altStr[20];
-    std::snprintf(altStr, sizeof(altStr), "%.1f °%c", altVal, cfg.useCelsius ? 'F' : 'C');
+    std::snprintf(altStr, sizeof(altStr), "%.1f°%c", altVal, cfg.useCelsius ? 'F' : 'C');
     char rhStr[12];
     std::snprintf(rhStr, sizeof(rhStr), "%u%%", static_cast<unsigned>(reading.humidity));
     char dpStr[16];
@@ -307,12 +327,15 @@ void drawSensorCard(const GfxRenderer& r, int cardX, int cardY, int cardW, int c
     char ahStr[20];
     std::snprintf(ahStr, sizeof(ahStr), "%.1f g/m³", ahVal);
 
-    const int rowY0 = cardY + 18;
-    const int rowPitch = 32;
-
-    // Row 0: Alternate-unit temperature (bold, right-aligned with subtle unit cue)
-    const int altW = r.getTextWidth(UI_10_FONT_ID, altStr, EpdFontFamily::BOLD);
-    r.drawText(UI_10_FONT_ID, colRight - altW, rowY0, altStr, true, EpdFontFamily::BOLD);
+    // Row 0 right side: Alternate-unit temperature next to IN/OUT
+    int altFont = UI_10_FONT_ID;
+    int altW = r.getTextWidth(altFont, altStr, EpdFontFamily::BOLD);
+    if (tagEndX + 6 + altW > colRight) {
+      altFont = SMALL_FONT_ID;
+      altW = r.getTextWidth(altFont, altStr, EpdFontFamily::BOLD);
+    }
+    const int altY = (altFont == SMALL_FONT_ID) ? (rowY0 + 3) : rowY0;
+    r.drawText(altFont, colRight - altW, altY, altStr, true, EpdFontFamily::BOLD);
     drawDottedHLine(r, colX, colRight, rowY0 + 25, 5);
 
     auto drawMetricRow = [&](int rowIdx, const char* label, const char* val, bool preferSmallVal) {
@@ -335,19 +358,18 @@ void drawSensorCard(const GfxRenderer& r, int cardX, int cardY, int cardW, int c
   } else {
     // Waiting / Out of range placeholder
     const char* dash = "--.-";
-    const int dw = 46;
-    const int dh = 90;
-    const int st = 10;
+    const int dw = 48;
+    const int dh = 104;
+    const int st = 11;
     const int gp = 7;
     const int w = measureBigString(dash, dw, st, gp);
-    drawBigStringAt(r, leftX0 + (leftW - w) / 2, cardY + (cardH - dh) / 2 + 6, dash, dw, dh, st, gp);
+    drawBigStringAt(r, leftX0 + (leftW - w) / 2, cardY + (cardH - dh) / 2, dash, dw, dh, st, gp);
 
-    const int colX = dividerX + 12;
-    const int colW = (cardX + cardW - 12) - colX;
+    drawDottedHLine(r, colX, colRight, rowY0 + 25, 5);
     const char* msg1 = isPrimary ? "Scanning" : "Waiting";
     const char* msg2 = isPrimary ? "for BLE..." : "for sensor";
-    drawTextCenteredInBox(r, SMALL_FONT_ID, EpdFontFamily::BOLD, colX, cardY + cardH / 2 - 24, colW, 20, msg1, true);
-    drawTextCenteredInBox(r, SMALL_FONT_ID, EpdFontFamily::REGULAR, colX, cardY + cardH / 2 + 2, colW, 20, msg2, true);
+    drawTextCenteredInBox(r, SMALL_FONT_ID, EpdFontFamily::BOLD, colX, cardY + 62, colW, 20, msg1, true);
+    drawTextCenteredInBox(r, SMALL_FONT_ID, EpdFontFamily::REGULAR, colX, cardY + 88, colW, 20, msg2, true);
   }
 }
 
@@ -771,22 +793,40 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& primar
   const int infoH = 56;
   renderer.drawRoundedRect(padX, infoY, contentW, infoH, 1, 12, true);
 
-  char batPart[40] = "";
+  char id0[5] = "";
+  char id1[5] = "";
+  if (primary.valid) formatShortMac4(primary.mac, id0);
+  if (secondary.valid) formatShortMac4(secondary.mac, id1);
+
+  char batPart[56] = "";
   const bool hasBat0 = primary.valid && primary.hasBattery;
   const bool hasBat1 = secondary.valid && secondary.hasBattery;
   if (hasBat0 && hasBat1) {
-    std::snprintf(batPart, sizeof(batPart), "In %u%% · Out %u%%", static_cast<unsigned>(primary.battery),
-                  static_cast<unsigned>(secondary.battery));
+    if (id0[0] && id1[0]) {
+      std::snprintf(batPart, sizeof(batPart), "In(%s) %u%% · Out(%s) %u%%", id0,
+                    static_cast<unsigned>(primary.battery), id1, static_cast<unsigned>(secondary.battery));
+    } else {
+      std::snprintf(batPart, sizeof(batPart), "In %u%% · Out %u%%", static_cast<unsigned>(primary.battery),
+                    static_cast<unsigned>(secondary.battery));
+    }
   } else if (hasBat0) {
-    std::snprintf(batPart, sizeof(batPart), "Bat %u%%", static_cast<unsigned>(primary.battery));
+    if (id0[0]) {
+      std::snprintf(batPart, sizeof(batPart), "In(%s) %u%%", id0, static_cast<unsigned>(primary.battery));
+    } else {
+      std::snprintf(batPart, sizeof(batPart), "Bat %u%%", static_cast<unsigned>(primary.battery));
+    }
   } else if (hasBat1) {
-    std::snprintf(batPart, sizeof(batPart), "Out %u%%", static_cast<unsigned>(secondary.battery));
+    if (id1[0]) {
+      std::snprintf(batPart, sizeof(batPart), "Out(%s) %u%%", id1, static_cast<unsigned>(secondary.battery));
+    } else {
+      std::snprintf(batPart, sizeof(batPart), "Out %u%%", static_cast<unsigned>(secondary.battery));
+    }
   }
 
   char timePart[40] = "";
   formatCompactUpdated(primary, secondary, cfg, timePart, sizeof(timePart));
 
-  char mainLine[88];
+  char mainLine[104];
   if (batPart[0] != '\0') {
     std::snprintf(mainLine, sizeof(mainLine), "%s  •  %s", batPart, timePart);
   } else {
@@ -794,12 +834,14 @@ void renderDashboard(const GfxRenderer& renderer, const SwitchBotReading& primar
   }
 
   const bool hasSyncLine = (cfg.syncLine != nullptr && cfg.syncLine[0] != '\0');
+  const int mainW = renderer.getTextWidth(UI_10_FONT_ID, mainLine, hasSyncLine ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
+  const int mainFont = (mainW > contentW - 16) ? SMALL_FONT_ID : UI_10_FONT_ID;
   if (hasSyncLine) {
-    renderer.drawCenteredText(UI_10_FONT_ID, infoY + 6, mainLine, true, EpdFontFamily::BOLD);
+    renderer.drawCenteredText(mainFont, infoY + (mainFont == SMALL_FONT_ID ? 9 : 6), mainLine, true,
+                              EpdFontFamily::BOLD);
     renderer.drawCenteredText(SMALL_FONT_ID, infoY + 32, cfg.syncLine, true, EpdFontFamily::REGULAR);
   } else {
-    drawTextCenteredInBox(renderer, UI_10_FONT_ID, EpdFontFamily::REGULAR, padX, infoY, contentW, infoH, mainLine,
-                          true);
+    drawTextCenteredInBox(renderer, mainFont, EpdFontFamily::REGULAR, padX, infoY, contentW, infoH, mainLine, true);
   }
 
   // --- Bottom Hint (Screensaver Mode) ---
