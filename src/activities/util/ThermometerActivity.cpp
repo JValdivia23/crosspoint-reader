@@ -105,6 +105,7 @@ void ThermometerActivity::loop() {
     lastInteractionMs = millis();
     forceFullCleanRefresh = true;
     // While charging, Left re-triggers an immediate onboard history sync for both sensors.
+    // On battery with 2 sensors, Left swaps IN <-> OUT cleanly.
     if (gpio.isUsbConnected() && !switchbot_history::isSyncing()) {
       syncTriggeredForSession0 = false;
       syncTriggeredForSession1 = false;
@@ -121,6 +122,22 @@ void ThermometerActivity::loop() {
           lastSyncAttemptMs1 = millis();
           syncTriggeredForSession1 = true;
         }
+      }
+    } else if (!gpio.isUsbConnected()) {
+      char newMac0[18] = "";
+      char newMac1[18] = "";
+      if (switchbot::swapSensorPair(newMac0, sizeof(newMac0), newMac1, sizeof(newMac1))) {
+        std::strncpy(SETTINGS.thermometerMac, newMac0, sizeof(SETTINGS.thermometerMac) - 1);
+        SETTINGS.thermometerMac[sizeof(SETTINGS.thermometerMac) - 1] = '\0';
+        std::strncpy(SETTINGS.thermometerMac2, newMac1, sizeof(SETTINGS.thermometerMac2) - 1);
+        SETTINGS.thermometerMac2[sizeof(SETTINGS.thermometerMac2) - 1] = '\0';
+        SETTINGS.saveToFile();
+        switchbot::swapTempHistory12h();
+        std::strncpy(loadedChartMac0, newMac0, sizeof(loadedChartMac0) - 1);
+        loadedChartMac0[sizeof(loadedChartMac0) - 1] = '\0';
+        std::strncpy(loadedChartMac1, newMac1, sizeof(loadedChartMac1) - 1);
+        loadedChartMac1[sizeof(loadedChartMac1) - 1] = '\0';
+        switchbot::getSensorPair(displayedPrimary, displayedSecondary, &displayedSensorCount);
       }
     }
     requestUpdate();
@@ -376,7 +393,7 @@ void ThermometerActivity::render(RenderLock&&) {
   thermometer_ui::renderDashboard(renderer, displayedPrimary, displayedSecondary, cfg);
 
   const char* unitToggleLabel = cfg.useCelsius ? "°F" : "°C";
-  const char* leftLabel = usbConnected ? "Sync" : "Refresh";
+  const char* leftLabel = usbConnected ? "Sync" : (displayedSensorCount >= 2 ? "Swap" : "Refresh");
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), unitToggleLabel, leftLabel, tr(STR_THERMOMETER_SLEEP_NOW));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 

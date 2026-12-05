@@ -1243,21 +1243,33 @@ void loop() {
         uint8_t* buf = display.getFrameBuffer();
         logSerial.write(buf, bufferSize);
         logSerial.printf("SCREENSHOT_END\n");
-#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+      } else if (cmd == "THERM_SWAP") {
+        char tmp[18] = "";
+        std::strncpy(tmp, SETTINGS.thermometerMac, sizeof(tmp) - 1);
+        std::strncpy(SETTINGS.thermometerMac, SETTINGS.thermometerMac2, sizeof(SETTINGS.thermometerMac) - 1);
+        SETTINGS.thermometerMac[sizeof(SETTINGS.thermometerMac) - 1] = '\0';
+        std::strncpy(SETTINGS.thermometerMac2, tmp, sizeof(SETTINGS.thermometerMac2) - 1);
+        SETTINGS.thermometerMac2[sizeof(SETTINGS.thermometerMac2) - 1] = '\0';
+        SETTINGS.saveToFile();
+        switchbot::setPreferredMacs(SETTINGS.thermometerMac[0] ? SETTINGS.thermometerMac : nullptr,
+                                    SETTINGS.thermometerMac2[0] ? SETTINGS.thermometerMac2 : nullptr);
+        switchbot::swapTempHistory12h();
+        activityManager.requestUpdate();
+        logSerial.printf("THERM_SWAP_OK in=%s out=%s\n", SETTINGS.thermometerMac, SETTINGS.thermometerMac2);
       } else if (cmd.startsWith("KEY ")) {
-        // CMD:KEY CONFIRM|BACK|HOME|NEXT|PREV: one click, as from a page turner.
+        // CMD:KEY CONFIRM|BACK|NEXT|PREV: one click, as from a page turner.
         String key = cmd.substring(4);
         key.trim();
         key.toUpperCase();
         const RemoteButton button = key == "CONFIRM" ? RemoteButton::Confirm
                                     : key == "BACK"  ? RemoteButton::Back
-                                    : key == "HOME"  ? RemoteButton::Home
                                     : key == "NEXT"  ? RemoteButton::Next
                                     : key == "PREV"  ? RemoteButton::Previous
                                                      : RemoteButton::None;
         const bool accepted = mappedInputManager.injectRemoteClick(button);
         remoteActed |= accepted;
         logSerial.print(accepted ? "KEY_OK\n" : "KEY_ERR\n");
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
       } else if (cmd == "LIGHT" || cmd.startsWith("LIGHT ")) {
         // CMD:LIGHT percent: frontlight brightness, 0 = off. Not saved.
         long percent;
