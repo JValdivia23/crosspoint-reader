@@ -45,7 +45,7 @@ int glyphWidth(char c, int digitW, int stroke) {
   if (c == 'o') return std::max(10, stroke * 2 + 4);  // degree ring
   if (c == '%') return digitW * 3 / 4;
   if (c == '-') return digitW * 2 / 3;
-  if (c == '1') return digitW * 5 / 8;
+  if (c == '1') return stroke + 6;
   return digitW;
 }
 
@@ -79,7 +79,7 @@ void drawSevenSegChar(const GfxRenderer& r, char c, int x, int y, int w, int h, 
 
   if (c == '1') {
     const int cw = glyphWidth('1', w, t);
-    const int rx = x + cw - t;
+    const int rx = x + (cw - t) / 2;
     r.fillRoundedRect(rx, y, t, h, rad, Color::Black);
     return;
   }
@@ -274,9 +274,9 @@ void drawSensorCard(const GfxRenderer& r, int cardX, int cardY, int cardW, int c
     int digitH = 122;
     int stroke = 13;
     int gap = 8;
-    int uDigitW = 22;
-    int uDigitH = 40;
-    int uStroke = 5;
+    int uDigitW = 24;
+    int uDigitH = 42;
+    int uStroke = 6;
     int uGap = 3;
     int sepGap = 6;
 
@@ -476,8 +476,8 @@ void drawHistoryChart12hDual(const GfxRenderer& renderer, int cardX, int cardY, 
 
   const int plotX = cardX + 48;
   const int plotW = cardW - 62;
-  const int plotY = cardY + 42;
-  const int plotH = cardH - 76;  // ~194 px in a 270px card
+  const int plotY = cardY + 50;
+  const int plotH = cardH - 84;  // ~186 px in a 270px card (clean gap under "LAST 12H")
 
   // Bottom X-axis labels
   const int xLabelY = plotY + plotH + 9;
